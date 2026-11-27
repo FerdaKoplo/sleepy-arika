@@ -6,12 +6,13 @@ export interface PocketStoreOptions {
 }
 
 /**
- * Encapsulates an isolated per-pocket in-memory key/value store and dirty-key tracker.
- * Dirty keys are never evicted before being flushed to persistent storage.
+ * Encapsulates an isolated per-pocket in-memory key/value store, dirty-key tracker,
+ * and deletion tombstones. Dirty keys are never evicted before being flushed.
  */
 export class PocketStore<TState> {
   private readonly entries = new Map<string, ClusterPocket<TState>>();
   private readonly dirtyKeys = new Set<string>();
+  private readonly tombstones = new Set<string>();
   private readonly retryCounts = new Map<string, number>();
   private readonly ttlMs?: number;
   private readonly maxEntries?: number;
@@ -23,6 +24,10 @@ export class PocketStore<TState> {
 
   public has(key: string): boolean {
     return this.entries.has(key);
+  }
+
+  public isTombstoned(key: string): boolean {
+    return this.tombstones.has(key);
   }
 
   public get(key: string): TState | undefined {
@@ -37,6 +42,7 @@ export class PocketStore<TState> {
   }
 
   public set(key: string, data: TState, markDirty = true): void {
+    this.tombstones.delete(key);
     this.entries.set(key, {
       data,
       lastAccessed: Date.now(),
@@ -44,6 +50,14 @@ export class PocketStore<TState> {
     if (markDirty) {
       this.dirtyKeys.add(key);
     }
+  }
+
+  public markDeleted(key: string): boolean {
+    const existed = this.entries.delete(key);
+    this.dirtyKeys.delete(key);
+    this.retryCounts.delete(key);
+    this.tombstones.add(key);
+    return existed;
   }
 
   public drainDirtyKeys(): string[] {
@@ -55,8 +69,29 @@ export class PocketStore<TState> {
 
   public requeueKeys(keys: string[]): void {
     for (const key of keys) {
-      this.dirtyKeys.add(key);
+      if (!this.tombstones.has(key)) {
+        this.dirtyKeys.add(key);
+      }
     }
+  }
+
+  public drainTombstones(): string[] {
+    if (this.tombstones.size === 0) return [];
+    const keys = Array.from(this.tombstones);
+    this.tombstones.clear();
+    return keys;
+  }
+
+  public requeueTombstones(keys: string[]): void {
+    for (const key of keys) {
+      if (!this.entries.has(key)) {
+        this.tombstones.add(key);
+      }
+    }
+  }
+
+  public getTombstones(): string[] {
+    return Array.from(this.tombstones);
   }
 
   public getDirtyEntries(): PocketBatchItem<TState>[] {
@@ -134,16 +169,18 @@ export class PocketStore<TState> {
     return evicted;
   }
 
-  public stats(): { size: number; dirty: number } {
+  public stats(): { size: number; dirty: number; tombstones: number } {
     return {
       size: this.entries.size,
       dirty: this.dirtyKeys.size,
+      tombstones: this.tombstones.size,
     };
   }
 
   public clear(): void {
     this.entries.clear();
     this.dirtyKeys.clear();
+    this.tombstones.clear();
     this.retryCounts.clear();
   }
 }

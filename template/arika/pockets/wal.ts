@@ -1,16 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export interface WalRecord<TState = unknown> {
-  op: "set";
-  key: string;
-  data: TState;
-  ts: number;
-}
+export type WalRecord<TState = unknown> =
+  | {
+      op: "set";
+      key: string;
+      data: TState;
+      ts: number;
+    }
+  | {
+      op: "delete";
+      key: string;
+      ts: number;
+    };
 
 /**
  * Append-only per-department Write-Ahead Log (WAL) for crash durability.
- * Entries are written synchronously to the OS page cache and compacted after successful DB flushes.
+ * Supports both state mutations ("set") and tombstones ("delete").
  */
 export class PocketWal<TState = unknown> {
   private readonly filePath: string;
@@ -26,13 +32,24 @@ export class PocketWal<TState = unknown> {
   }
 
   public appendSet(key: string, data: TState): void {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    const record: WalRecord<TState> = {
+    this.appendRecord({
       op: "set",
       key,
       data,
       ts: Date.now(),
-    };
+    });
+  }
+
+  public appendDelete(key: string): void {
+    this.appendRecord({
+      op: "delete",
+      key,
+      ts: Date.now(),
+    });
+  }
+
+  private appendRecord(record: WalRecord<TState>): void {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
     fs.appendFileSync(this.filePath, `${JSON.stringify(record)}\n`, "utf8");
   }
 
@@ -48,7 +65,11 @@ export class PocketWal<TState = unknown> {
       if (!trimmed) continue;
       try {
         const parsed = JSON.parse(trimmed) as WalRecord<TState>;
-        if (parsed && parsed.op === "set" && typeof parsed.key === "string") {
+        if (
+          parsed &&
+          typeof parsed.key === "string" &&
+          (parsed.op === "set" || parsed.op === "delete")
+        ) {
           records.push(parsed);
         }
       } catch {
@@ -59,32 +80,53 @@ export class PocketWal<TState = unknown> {
   }
 
   /**
-   * Truncates the WAL if no dirty entries remain, or atomically rewrites it
-   * with only the keys that became dirty while a flush was in flight.
+   * Truncates the WAL if no dirty/tombstoned entries remain, or atomically rewrites it
+   * with only the keys that changed while a flush was in flight.
    */
-  public compact(remainingDirty: Array<{ key: string; data: TState }>): void {
-    if (!fs.existsSync(this.filePath) && remainingDirty.length === 0) return;
+  public compact(
+    remainingDirty: Array<{ key: string; data: TState }>,
+    remainingTombstones: string[] = [],
+  ): void {
+    if (
+      !fs.existsSync(this.filePath) &&
+      remainingDirty.length === 0 &&
+      remainingTombstones.length === 0
+    ) {
+      return;
+    }
 
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    if (remainingDirty.length === 0) {
+    if (remainingDirty.length === 0 && remainingTombstones.length === 0) {
       fs.writeFileSync(this.filePath, "", "utf8");
       return;
     }
 
     const tempPath = `${this.filePath}.tmp`;
-    const payload =
-      remainingDirty
-        .map(({ key, data }) =>
-          JSON.stringify({
-            op: "set",
-            key,
-            data,
-            ts: Date.now(),
-          } satisfies WalRecord<TState>),
-        )
-        .join("\n") + "\n";
+    const now = Date.now();
+    const lines: string[] = [];
 
-    fs.writeFileSync(tempPath, payload, "utf8");
+    for (const { key, data } of remainingDirty) {
+      lines.push(
+        JSON.stringify({
+          op: "set",
+          key,
+          data,
+          ts: now,
+        } satisfies WalRecord<TState>),
+      );
+    }
+
+    for (const key of remainingTombstones) {
+      lines.push(
+        JSON.stringify({
+          op: "delete",
+          key,
+          ts: now,
+        } satisfies WalRecord<TState>),
+      );
+    }
+
+    fs.writeFileSync(tempPath, `${lines.join("\n")}\n`, "utf8");
     fs.renameSync(tempPath, this.filePath);
   }
 

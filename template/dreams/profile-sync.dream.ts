@@ -24,3 +24,13 @@ export async function syncProfileBatch(
 
   await prisma.$transaction(syncOperations);
 }
+
+export async function deleteProfileBatch(keys: string[]): Promise<void> {
+  if (keys.length === 0) return;
+
+  await prisma.profile.deleteMany({
+    where: {
+      id: { in: keys },
+    },
+  });
+}

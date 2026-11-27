@@ -8,6 +8,11 @@ export interface PocketBatchItem<T = unknown> {
   data: T;
 }
 
+export interface PocketMutateEntry<TInput = unknown> {
+  key: string;
+  input: TInput;
+}
+
 export interface PocketConfig<TState, TInput> {
   /** Unique namespace for this pocket across all workers. */
   name: string;
@@ -17,11 +22,13 @@ export interface PocketConfig<TState, TInput> {
   load?: (key: string) => Promise<TState | undefined>;
   /** Optional persistence delegate invoked when dirty keys are flushed. */
   onSync?: (batch: PocketBatchItem<TState>[]) => Promise<void>;
+  /** Optional persistence delegate invoked when deleted keys (tombstones) are flushed. */
+  onDelete?: (keys: string[]) => Promise<void>;
   /** Evict clean (non-dirty) entries older than this duration in ms. */
   ttlMs?: number;
   /** Maximum clean+dirty entries before oldest clean entries are evicted. */
   maxEntries?: number;
-  /** Trigger an early background flush when dirty keys reach this count. */
+  /** Trigger an early background flush when dirty/tombstoned keys reach this count. */
   maxDirtyKeys?: number;
   /** Maximum flush attempts per dirty key before routing to `onDeadLetter`. Default: 3. */
   maxRetries?: number;
@@ -48,6 +55,17 @@ export interface PocketTransport {
     pocketName: string,
     key: string,
   ): Promise<TState | undefined>;
+  deleteRemote(pocketName: string, key: string): Promise<boolean>;
+  mutateManyRemote<TState, TInput>(
+    targetDepartment: string,
+    pocketName: string,
+    entries: PocketMutateEntry<TInput>[],
+  ): Promise<Array<{ key: string; data: TState }>>;
+  getManyRemote<TState>(
+    targetDepartment: string,
+    pocketName: string,
+    keys: string[],
+  ): Promise<Array<{ key: string; data: TState | undefined }>>;
 }
 
 export type ArikaSyncDelegate = (
@@ -77,6 +95,30 @@ export type ArikaIpcMessage =
       targetDepartment: string;
       pocketName: string;
       key: string;
+    }
+  | {
+      type: "ARIKA_RPC_DELETE";
+      requestId: string;
+      sourceDepartment: string;
+      targetDepartment: string;
+      pocketName: string;
+      key: string;
+    }
+  | {
+      type: "ARIKA_RPC_MUTATE_MANY";
+      requestId: string;
+      sourceDepartment: string;
+      targetDepartment: string;
+      pocketName: string;
+      entries: PocketMutateEntry<unknown>[];
+    }
+  | {
+      type: "ARIKA_RPC_GET_MANY";
+      requestId: string;
+      sourceDepartment: string;
+      targetDepartment: string;
+      pocketName: string;
+      keys: string[];
     }
   | {
       type: "ARIKA_RPC_RESPONSE";

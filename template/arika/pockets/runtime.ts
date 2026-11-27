@@ -1,15 +1,26 @@
 import { ArikaRing } from "./ring";
-import type { ArikaSyncDelegate, PocketTransport } from "./type";
+import type {
+  ArikaSyncDelegate,
+  PocketMutateEntry,
+  PocketTransport,
+} from "./type";
 
 export interface PocketInstance {
   readonly name: string;
   applyLocalMutate(key: string, input: unknown): Promise<unknown>;
   applyLocalGet(key: string): Promise<unknown>;
+  applyLocalDelete(key: string): Promise<boolean>;
+  applyLocalMutateMany(
+    entries: PocketMutateEntry<unknown>[],
+  ): Promise<Array<{ key: string; data: unknown }>>;
+  applyLocalGetMany(
+    keys: string[],
+  ): Promise<Array<{ key: string; data: unknown }>>;
   configureWal(walDir: string, departmentId: string): void;
   recoverFromWal(): number;
   flush(fallbackDelegate?: ArikaSyncDelegate): Promise<number>;
   evict(): number;
-  stats(): { size: number; dirty: number };
+  stats(): { size: number; dirty: number; tombstones: number };
   clear(): void;
 }
 
@@ -39,11 +50,27 @@ class LocalPocketTransport implements PocketTransport {
   public async getRemote<TState>(): Promise<TState | undefined> {
     throw new Error("Remote IPC get called in local transport mode.");
   }
+
+  public async deleteRemote(): Promise<boolean> {
+    throw new Error("Remote IPC delete called in local transport mode.");
+  }
+
+  public async mutateManyRemote<TState, TInput>(): Promise<
+    Array<{ key: string; data: TState }>
+  > {
+    throw new Error("Remote IPC mutateMany called in local transport mode.");
+  }
+
+  public async getManyRemote<TState>(): Promise<
+    Array<{ key: string; data: TState | undefined }>
+  > {
+    throw new Error("Remote IPC getMany called in local transport mode.");
+  }
 }
 
 /**
  * Central coordinator encapsulating registered pockets, WAL recovery,
- * threshold notifications, and cluster transport binding.
+ * threshold notifications, and cluster/distributed transport binding.
  */
 export class PocketRuntime {
   private readonly pockets = new Map<string, PocketInstance>();
@@ -107,27 +134,48 @@ export class PocketRuntime {
     this.thresholdListener?.(pocketName);
   }
 
+  private requirePocket(pocketName: string): PocketInstance {
+    const pocket = this.pockets.get(pocketName);
+    if (!pocket) {
+      throw new Error(`Unknown pocket "${pocketName}" on target worker.`);
+    }
+    return pocket;
+  }
+
   public async handleRemoteMutate(
     pocketName: string,
     key: string,
     input: unknown,
   ): Promise<unknown> {
-    const pocket = this.pockets.get(pocketName);
-    if (!pocket) {
-      throw new Error(`Unknown pocket "${pocketName}" on target worker.`);
-    }
-    return pocket.applyLocalMutate(key, input);
+    return this.requirePocket(pocketName).applyLocalMutate(key, input);
   }
 
   public async handleRemoteGet(
     pocketName: string,
     key: string,
   ): Promise<unknown> {
-    const pocket = this.pockets.get(pocketName);
-    if (!pocket) {
-      throw new Error(`Unknown pocket "${pocketName}" on target worker.`);
-    }
-    return pocket.applyLocalGet(key);
+    return this.requirePocket(pocketName).applyLocalGet(key);
+  }
+
+  public async handleRemoteDelete(
+    pocketName: string,
+    key: string,
+  ): Promise<boolean> {
+    return this.requirePocket(pocketName).applyLocalDelete(key);
+  }
+
+  public async handleRemoteMutateMany(
+    pocketName: string,
+    entries: PocketMutateEntry<unknown>[],
+  ): Promise<Array<{ key: string; data: unknown }>> {
+    return this.requirePocket(pocketName).applyLocalMutateMany(entries);
+  }
+
+  public async handleRemoteGetMany(
+    pocketName: string,
+    keys: string[],
+  ): Promise<Array<{ key: string; data: unknown }>> {
+    return this.requirePocket(pocketName).applyLocalGetMany(keys);
   }
 
   public async flushPocket(

@@ -4,6 +4,7 @@ import { ProfilePocket } from "wakes/profile.wake";
 import { healthCheckWhisper } from "whispers/health";
 import {
   clusteredProfileWhisper,
+  deleteProfileWhisper,
   getProfileWhisper,
   searchProfileWhisper,
 } from "whispers/profile.whisper";
@@ -18,6 +19,7 @@ arika
     healthCheckWhisper,
     clusteredProfileWhisper,
     getProfileWhisper,
+    deleteProfileWhisper,
     searchProfileWhisper,
   ])
   .onShutdown(() => prisma.$disconnect())

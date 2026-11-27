@@ -65,6 +65,29 @@ export const getProfileWhisper = defineWhisper<ProfileParamsSchema>({
   },
 });
 
+export const deleteProfileWhisper = defineWhisper<ProfileParamsSchema>({
+  method: "DELETE",
+  url: "/api/clustered/profile/:id",
+  options: {
+    schema: {
+      params: {
+        type: "object",
+        required: ["id"],
+        properties: {
+          id: { type: "string", minLength: 1 },
+        },
+      },
+    },
+  },
+  handler: async (request) => {
+    const existedInCache = await ProfileWake.deleteProfile(request.params.id);
+    return {
+      message: "Profile marked for deletion in memory cluster",
+      existedInCache,
+    };
+  },
+});
+
 export const searchProfileWhisper = defineWhisper<{
   Querystring: PaginationParams;
 }>({

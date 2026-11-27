@@ -1,7 +1,10 @@
 import { definePocket } from "@arika/pockets/pocket";
 import { prisma } from "compartments/adapter";
 import { ProfileData, ProfileMutationInput } from "compartments/interfaces";
-import { syncProfileBatch } from "dreams/profile-sync.dream";
+import {
+  deleteProfileBatch,
+  syncProfileBatch,
+} from "dreams/profile-sync.dream";
 
 export const ProfilePocket = definePocket<ProfileData, ProfileMutationInput>({
   name: "profile",
@@ -26,6 +29,7 @@ export const ProfilePocket = definePocket<ProfileData, ProfileMutationInput>({
     };
   },
   onSync: syncProfileBatch,
+  onDelete: deleteProfileBatch,
   onDeadLetter: (item, error) => {
     console.error(
       `[ProfilePocket] Dead-lettered key "${item.key}" after max retries:`,
@@ -41,5 +45,9 @@ export const ProfileWake = {
 
   getProfile(userId: string) {
     return ProfilePocket.get(userId);
+  },
+
+  deleteProfile(userId: string) {
+    return ProfilePocket.delete(userId);
   },
 };

@@ -8,6 +8,7 @@ import type {
   ArikaSyncDelegate,
   PocketBatchItem,
   PocketConfig,
+  PocketMutateEntry,
 } from "./type";
 import { PocketWal } from "./wal";
 
@@ -15,8 +16,8 @@ const DEFAULT_MAX_RETRIES = 3;
 const ISOLATION_CIRCUIT_BREAKER_LIMIT = 5;
 
 /**
- * Encapsulated write-behind memory partition with optional WAL durability,
- * poison-pill isolation, and threshold-triggered flushing.
+ * Encapsulated write-behind memory partition with WAL durability,
+ * deletion tombstones, batch operations, and poison-pill isolation.
  */
 export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance {
   public readonly name: string;
@@ -64,7 +65,11 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
 
     let restored = 0;
     for (const record of records) {
-      this.store.set(record.key, record.data, true);
+      if (record.op === "set") {
+        this.store.set(record.key, record.data, true);
+      } else {
+        this.store.markDeleted(record.key);
+      }
       restored++;
     }
     return restored;
@@ -86,6 +91,99 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
     return transport.getRemote<TState>(this.name, key);
   }
 
+  public async delete(key: string): Promise<boolean> {
+    const transport = this.runtime.getTransport();
+    if (transport.isLocalOwner(key)) {
+      return this.applyLocalDelete(key);
+    }
+    return transport.deleteRemote(this.name, key);
+  }
+
+  public async mutateMany(
+    entries: PocketMutateEntry<TInput>[],
+  ): Promise<Map<string, TState>> {
+    const transport = this.runtime.getTransport();
+    const results = new Map<string, TState>();
+    const remoteGroups = new Map<string, PocketMutateEntry<TInput>[]>();
+
+    for (const entry of entries) {
+      if (transport.isLocalOwner(entry.key)) {
+        results.set(
+          entry.key,
+          await this.applyLocalMutate(entry.key, entry.input),
+        );
+      } else {
+        const owner = transport.resolveOwner(entry.key);
+        const list = remoteGroups.get(owner) ?? [];
+        list.push(entry);
+        remoteGroups.set(owner, list);
+      }
+    }
+
+    const remoteResponses = await Promise.all(
+      Array.from(remoteGroups.entries()).map(([owner, group]) =>
+        transport.mutateManyRemote<TState, TInput>(owner, this.name, group),
+      ),
+    );
+
+    for (const groupResults of remoteResponses) {
+      for (const item of groupResults) {
+        results.set(item.key, item.data);
+      }
+    }
+
+    // Preserve deterministic caller key iteration order.
+    const ordered = new Map<string, TState>();
+    for (const entry of entries) {
+      const value = results.get(entry.key);
+      if (value !== undefined) {
+        ordered.set(entry.key, value);
+      }
+    }
+    return ordered;
+  }
+
+  public async getMany(
+    keys: string[],
+  ): Promise<Map<string, TState | undefined>> {
+    const transport = this.runtime.getTransport();
+    const results = new Map<string, TState | undefined>();
+    const remoteGroups = new Map<string, string[]>();
+    const seen = new Set<string>();
+
+    for (const key of keys) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      if (transport.isLocalOwner(key)) {
+        results.set(key, await this.applyLocalGet(key));
+      } else {
+        const owner = transport.resolveOwner(key);
+        const list = remoteGroups.get(owner) ?? [];
+        list.push(key);
+        remoteGroups.set(owner, list);
+      }
+    }
+
+    const remoteResponses = await Promise.all(
+      Array.from(remoteGroups.entries()).map(([owner, groupKeys]) =>
+        transport.getManyRemote<TState>(owner, this.name, groupKeys),
+      ),
+    );
+
+    for (const groupResults of remoteResponses) {
+      for (const item of groupResults) {
+        results.set(item.key, item.data);
+      }
+    }
+
+    const ordered = new Map<string, TState | undefined>();
+    for (const key of keys) {
+      ordered.set(key, results.get(key));
+    }
+    return ordered;
+  }
+
   public async applyLocalMutate(key: string, input: TInput): Promise<TState> {
     await this.ensureLoaded(key);
     // Re-read synchronously after awaiting load so concurrent cold-start mutations serialize cleanly.
@@ -94,14 +192,7 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
     this.wal?.appendSet(key, nextState);
     this.store.set(key, nextState, true);
 
-    if (
-      this.config.maxDirtyKeys !== undefined &&
-      this.config.maxDirtyKeys > 0 &&
-      this.store.stats().dirty >= this.config.maxDirtyKeys
-    ) {
-      this.runtime.notifyDirtyThreshold(this.name);
-    }
-
+    this.checkThreshold();
     return nextState;
   }
 
@@ -109,7 +200,54 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
     return this.ensureLoaded(key);
   }
 
+  public async applyLocalDelete(key: string): Promise<boolean> {
+    this.wal?.appendDelete(key);
+    const existed = this.store.markDeleted(key);
+    this.checkThreshold();
+    return existed;
+  }
+
+  public async applyLocalMutateMany(
+    entries: PocketMutateEntry<unknown>[],
+  ): Promise<Array<{ key: string; data: unknown }>> {
+    const results: Array<{ key: string; data: unknown }> = [];
+    for (const entry of entries) {
+      const data = await this.applyLocalMutate(
+        entry.key,
+        entry.input as TInput,
+      );
+      results.push({ key: entry.key, data });
+    }
+    return results;
+  }
+
+  public async applyLocalGetMany(
+    keys: string[],
+  ): Promise<Array<{ key: string; data: unknown }>> {
+    const results: Array<{ key: string; data: unknown }> = [];
+    for (const key of keys) {
+      const data = await this.applyLocalGet(key);
+      results.push({ key, data });
+    }
+    return results;
+  }
+
+  private checkThreshold(): void {
+    const stats = this.store.stats();
+    if (
+      this.config.maxDirtyKeys !== undefined &&
+      this.config.maxDirtyKeys > 0 &&
+      stats.dirty + stats.tombstones >= this.config.maxDirtyKeys
+    ) {
+      this.runtime.notifyDirtyThreshold(this.name);
+    }
+  }
+
   private async ensureLoaded(key: string): Promise<TState | undefined> {
+    if (this.store.isTombstoned(key)) {
+      return undefined;
+    }
+
     if (this.store.has(key)) {
       return this.store.get(key);
     }
@@ -123,9 +261,14 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
       pendingLoad = this.config
         .load(key)
         .then((loaded) => {
-          if (loaded !== undefined && !this.store.has(key)) {
+          if (
+            loaded !== undefined &&
+            !this.store.has(key) &&
+            !this.store.isTombstoned(key)
+          ) {
             this.store.set(key, loaded, false);
           }
+          if (this.store.isTombstoned(key)) return undefined;
           return this.store.peek(key) ?? loaded;
         })
         .finally(() => {
@@ -141,44 +284,66 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
     if (this.isFlushing) return 0;
 
     const handler = this.config.onSync;
-    if (!handler && !fallbackDelegate) return 0;
+    const deleteHandler = this.config.onDelete;
 
-    const dirtyKeys = this.store.drainDirtyKeys();
-    if (dirtyKeys.length === 0) return 0;
+    const dirtyKeys =
+      handler || fallbackDelegate ? this.store.drainDirtyKeys() : [];
+    const tombstoneKeys = deleteHandler ? this.store.drainTombstones() : [];
+
+    if (dirtyKeys.length === 0 && tombstoneKeys.length === 0) return 0;
 
     this.isFlushing = true;
+    let totalProcessed = 0;
+
     try {
-      if (handler) {
-        const batch = this.store.extractBatch(dirtyKeys);
-        if (batch.length === 0) return 0;
-
-        try {
-          await handler(batch);
-          for (const item of batch) {
-            this.store.clearRetry(item.key);
+      if (dirtyKeys.length > 0) {
+        if (handler) {
+          const batch = this.store.extractBatch(dirtyKeys);
+          if (batch.length > 0) {
+            try {
+              await handler(batch);
+              for (const item of batch) {
+                this.store.clearRetry(item.key);
+              }
+              totalProcessed += batch.length;
+            } catch (batchError) {
+              totalProcessed += await this.isolateFailedBatch(
+                handler,
+                batch,
+                batchError,
+              );
+            }
           }
-          this.compactWal();
-          return batch.length;
-        } catch (batchError) {
-          return await this.isolateFailedBatch(handler, batch, batchError);
+        } else if (fallbackDelegate) {
+          try {
+            await fallbackDelegate(dirtyKeys, this.store.snapshotRaw());
+            for (const key of dirtyKeys) {
+              this.store.clearRetry(key);
+            }
+            totalProcessed += dirtyKeys.length;
+          } catch (error) {
+            this.store.requeueKeys(dirtyKeys);
+            if (tombstoneKeys.length > 0) {
+              this.store.requeueTombstones(tombstoneKeys);
+            }
+            throw error;
+          }
         }
       }
 
-      if (fallbackDelegate) {
+      if (tombstoneKeys.length > 0 && deleteHandler) {
         try {
-          await fallbackDelegate(dirtyKeys, this.store.snapshotRaw());
-          for (const key of dirtyKeys) {
-            this.store.clearRetry(key);
-          }
+          await deleteHandler(tombstoneKeys);
+          totalProcessed += tombstoneKeys.length;
+        } catch (deleteError) {
+          this.store.requeueTombstones(tombstoneKeys);
           this.compactWal();
-          return dirtyKeys.length;
-        } catch (error) {
-          this.store.requeueKeys(dirtyKeys);
-          throw error;
+          throw deleteError;
         }
       }
 
-      return 0;
+      this.compactWal();
+      return totalProcessed;
     } finally {
       this.isFlushing = false;
     }
@@ -191,7 +356,6 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
   ): Promise<number> {
     const maxRetries = Math.max(1, this.config.maxRetries ?? DEFAULT_MAX_RETRIES);
 
-    // Single-item batch failed: handle retry/dead-letter directly without redundant retry call.
     if (batch.length === 1) {
       await this.handleFailedItem(batch[0], batchError, maxRetries);
       this.compactWal();
@@ -214,7 +378,6 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
         consecutiveFailures++;
         await this.handleFailedItem(item, itemError, maxRetries);
 
-        // Protect DB pools during full outages by short-circuiting and re-queuing remaining items.
         if (consecutiveFailures >= ISOLATION_CIRCUIT_BREAKER_LIMIT) {
           const remainingKeys = batch.slice(i + 1).map((entry) => entry.key);
           this.store.requeueKeys(remainingKeys);
@@ -256,14 +419,14 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
 
   private compactWal(): void {
     if (!this.wal) return;
-    this.wal.compact(this.store.getDirtyEntries());
+    this.wal.compact(this.store.getDirtyEntries(), this.store.getTombstones());
   }
 
   public evict(): number {
     return this.store.evictStale();
   }
 
-  public stats(): { size: number; dirty: number } {
+  public stats(): { size: number; dirty: number; tombstones: number } {
     return this.store.stats();
   }
 

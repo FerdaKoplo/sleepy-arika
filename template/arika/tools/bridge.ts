@@ -3,7 +3,11 @@ import crypto from "node:crypto";
 import process from "node:process";
 import type { ArikaRing } from "../pockets/ring";
 import { pocketRuntime, type PocketRuntime } from "../pockets/runtime";
-import type { ArikaIpcMessage, PocketTransport } from "../pockets/type";
+import type {
+  ArikaIpcMessage,
+  PocketMutateEntry,
+  PocketTransport,
+} from "../pockets/type";
 
 interface PendingRpc {
   resolve: (value: unknown) => void;
@@ -79,54 +83,53 @@ export class ClusterBridge implements PocketTransport {
       return;
     }
 
-    if (msg.type === "ARIKA_RPC_MUTATE") {
-      try {
-        const result = await this.runtime.handleRemoteMutate(
-          msg.pocketName,
-          msg.key,
-          msg.input,
-        );
-        sendIpcToPrimary({
-          type: "ARIKA_RPC_RESPONSE",
-          requestId: msg.requestId,
-          targetDepartment: msg.sourceDepartment,
-          ok: true,
-          data: result,
-        });
-      } catch (err) {
-        sendIpcToPrimary({
-          type: "ARIKA_RPC_RESPONSE",
-          requestId: msg.requestId,
-          targetDepartment: msg.sourceDepartment,
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-      return;
-    }
+    const reply = (ok: boolean, data?: unknown, error?: string) => {
+      sendIpcToPrimary({
+        type: "ARIKA_RPC_RESPONSE",
+        requestId: msg.requestId,
+        targetDepartment: msg.sourceDepartment,
+        ok,
+        data,
+        error,
+      });
+    };
 
-    if (msg.type === "ARIKA_RPC_GET") {
-      try {
-        const result = await this.runtime.handleRemoteGet(
-          msg.pocketName,
-          msg.key,
+    try {
+      if (msg.type === "ARIKA_RPC_MUTATE") {
+        reply(
+          true,
+          await this.runtime.handleRemoteMutate(
+            msg.pocketName,
+            msg.key,
+            msg.input,
+          ),
         );
-        sendIpcToPrimary({
-          type: "ARIKA_RPC_RESPONSE",
-          requestId: msg.requestId,
-          targetDepartment: msg.sourceDepartment,
-          ok: true,
-          data: result,
-        });
-      } catch (err) {
-        sendIpcToPrimary({
-          type: "ARIKA_RPC_RESPONSE",
-          requestId: msg.requestId,
-          targetDepartment: msg.sourceDepartment,
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      } else if (msg.type === "ARIKA_RPC_GET") {
+        reply(
+          true,
+          await this.runtime.handleRemoteGet(msg.pocketName, msg.key),
+        );
+      } else if (msg.type === "ARIKA_RPC_DELETE") {
+        reply(
+          true,
+          await this.runtime.handleRemoteDelete(msg.pocketName, msg.key),
+        );
+      } else if (msg.type === "ARIKA_RPC_MUTATE_MANY") {
+        reply(
+          true,
+          await this.runtime.handleRemoteMutateMany(
+            msg.pocketName,
+            msg.entries,
+          ),
+        );
+      } else if (msg.type === "ARIKA_RPC_GET_MANY") {
+        reply(
+          true,
+          await this.runtime.handleRemoteGetMany(msg.pocketName, msg.keys),
+        );
       }
+    } catch (err) {
+      reply(false, undefined, err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -135,12 +138,11 @@ export class ClusterBridge implements PocketTransport {
     key: string,
     input: TInput,
   ): Promise<TState> {
-    const targetDepartment = this.resolveOwner(key);
     return this.sendRpc<TState>({
       type: "ARIKA_RPC_MUTATE",
       requestId: crypto.randomUUID(),
       sourceDepartment: this.departmentId,
-      targetDepartment,
+      targetDepartment: this.resolveOwner(key),
       pocketName,
       key,
       input,
@@ -151,22 +153,59 @@ export class ClusterBridge implements PocketTransport {
     pocketName: string,
     key: string,
   ): Promise<TState | undefined> {
-    const targetDepartment = this.resolveOwner(key);
     return this.sendRpc<TState | undefined>({
       type: "ARIKA_RPC_GET",
       requestId: crypto.randomUUID(),
       sourceDepartment: this.departmentId,
-      targetDepartment,
+      targetDepartment: this.resolveOwner(key),
       pocketName,
       key,
     });
   }
 
+  public deleteRemote(pocketName: string, key: string): Promise<boolean> {
+    return this.sendRpc<boolean>({
+      type: "ARIKA_RPC_DELETE",
+      requestId: crypto.randomUUID(),
+      sourceDepartment: this.departmentId,
+      targetDepartment: this.resolveOwner(key),
+      pocketName,
+      key,
+    });
+  }
+
+  public mutateManyRemote<TState, TInput>(
+    targetDepartment: string,
+    pocketName: string,
+    entries: PocketMutateEntry<TInput>[],
+  ): Promise<Array<{ key: string; data: TState }>> {
+    return this.sendRpc<Array<{ key: string; data: TState }>>({
+      type: "ARIKA_RPC_MUTATE_MANY",
+      requestId: crypto.randomUUID(),
+      sourceDepartment: this.departmentId,
+      targetDepartment,
+      pocketName,
+      entries,
+    });
+  }
+
+  public getManyRemote<TState>(
+    targetDepartment: string,
+    pocketName: string,
+    keys: string[],
+  ): Promise<Array<{ key: string; data: TState | undefined }>> {
+    return this.sendRpc<Array<{ key: string; data: TState | undefined }>>({
+      type: "ARIKA_RPC_GET_MANY",
+      requestId: crypto.randomUUID(),
+      sourceDepartment: this.departmentId,
+      targetDepartment,
+      pocketName,
+      keys,
+    });
+  }
+
   private sendRpc<TResult>(
-    message: Extract<
-      ArikaIpcMessage,
-      { type: "ARIKA_RPC_MUTATE" | "ARIKA_RPC_GET" }
-    >,
+    message: Exclude<ArikaIpcMessage, { type: "ARIKA_RPC_RESPONSE" }>,
   ): Promise<TResult> {
     if (!process.send) {
       return Promise.reject(
@@ -214,11 +253,7 @@ export function bindPrimaryRouter(
       return;
     }
 
-    // Fail fast back to caller if the target department worker is currently respawning.
-    if (
-      (raw.type === "ARIKA_RPC_MUTATE" || raw.type === "ARIKA_RPC_GET") &&
-      sourceWorker.isConnected()
-    ) {
+    if (raw.type !== "ARIKA_RPC_RESPONSE" && sourceWorker.isConnected()) {
       sourceWorker.send({
         type: "ARIKA_RPC_RESPONSE",
         requestId: raw.requestId,
@@ -238,6 +273,9 @@ export function isArikaIpcMessage(value: unknown): value is ArikaIpcMessage {
   return (
     type === "ARIKA_RPC_MUTATE" ||
     type === "ARIKA_RPC_GET" ||
+    type === "ARIKA_RPC_DELETE" ||
+    type === "ARIKA_RPC_MUTATE_MANY" ||
+    type === "ARIKA_RPC_GET_MANY" ||
     type === "ARIKA_RPC_RESPONSE"
   );
 }
