@@ -9,6 +9,6 @@ export default defineConfig({
   datasource: {
     url:
       process.env["DATABASE_URL"] ||
-      "mysql://admin:password@localhost:3306/arika-db",
+      "mysql://admin:password@127.0.0.1:3306/arika-db",
   },
 });

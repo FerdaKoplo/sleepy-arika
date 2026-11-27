@@ -14,9 +14,11 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@prisma/adapter-mariadb": "^7.10.0",
     "@prisma/client": "^7.10.0",
     "dotenv": "^16.4.7",
-    "fastify": "^4.26.0"
+    "fastify": "^4.26.0",
+    "mariadb": "^3.5.4"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

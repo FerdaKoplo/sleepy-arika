@@ -66,8 +66,6 @@ In the original side-by-side Postman benchmark (100 concurrent virtual users for
 
 ```bash
 npx call-arika my-arika-app
-# or non-interactively:
-npx call-arika my-arika-app --db mysql   # mysql | postgres | mongo
 ```
 
 Then inside the generated project:
