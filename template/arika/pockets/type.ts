@@ -21,6 +21,17 @@ export interface PocketConfig<TState, TInput> {
   ttlMs?: number;
   /** Maximum clean+dirty entries before oldest clean entries are evicted. */
   maxEntries?: number;
+  /** Trigger an early background flush when dirty keys reach this count. */
+  maxDirtyKeys?: number;
+  /** Maximum flush attempts per dirty key before routing to `onDeadLetter`. Default: 3. */
+  maxRetries?: number;
+  /** Invoked when a dirty key exceeds `maxRetries` during flush isolation. */
+  onDeadLetter?: (
+    item: PocketBatchItem<TState>,
+    error: unknown,
+  ) => Promise<void> | void;
+  /** Optional override directory for this pocket's Write-Ahead Log. */
+  walDir?: string;
 }
 
 export interface PocketTransport {

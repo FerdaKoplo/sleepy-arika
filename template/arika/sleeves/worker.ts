@@ -11,7 +11,7 @@ export interface SyncSchedulerOptions {
 
 /**
  * Encapsulates background write-behind flushing and clean-entry eviction.
- * Prevents overlapping flushes and spreads worker DB writes via optional jitter.
+ * Supports both interval-based and dirty-threshold-triggered flushes with re-entrancy protection.
  */
 export class SyncScheduler {
   private readonly intervalMs: number;
@@ -23,6 +23,8 @@ export class SyncScheduler {
   private timer?: ReturnType<typeof setTimeout>;
   private stopped = false;
   private isFlushing = false;
+  private readonly pendingThresholdPockets = new Set<string>();
+  private drainingThresholds = false;
 
   constructor(options: SyncSchedulerOptions) {
     this.intervalMs = options.intervalMs;
@@ -38,15 +40,45 @@ export class SyncScheduler {
 
   public start(): void {
     if (this.timer || this.stopped) return;
+    this.runtime.setThresholdListener((pocketName) => {
+      this.triggerThresholdFlush(pocketName);
+    });
     this.scheduleNext();
   }
 
   public stop(): void {
     this.stopped = true;
+    this.runtime.setThresholdListener(undefined);
+    this.pendingThresholdPockets.clear();
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+  }
+
+  private triggerThresholdFlush(pocketName: string): void {
+    if (this.stopped) return;
+    this.pendingThresholdPockets.add(pocketName);
+    if (this.drainingThresholds) return;
+    this.drainingThresholds = true;
+
+    queueMicrotask(async () => {
+      try {
+        while (!this.stopped && this.pendingThresholdPockets.size > 0) {
+          const nextName = this.pendingThresholdPockets.values().next().value;
+          if (!nextName) break;
+          this.pendingThresholdPockets.delete(nextName);
+          try {
+            await this.runtime.flushPocket(nextName, this.fallbackDelegate);
+            this.runtime.evictAll();
+          } catch (err) {
+            this.onError(err);
+          }
+        }
+      } finally {
+        this.drainingThresholds = false;
+      }
+    });
   }
 
   private scheduleNext(): void {

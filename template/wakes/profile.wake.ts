@@ -7,6 +7,8 @@ export const ProfilePocket = definePocket<ProfileData, ProfileMutationInput>({
   name: "profile",
   ttlMs: 5 * 60 * 1000,
   maxEntries: 50_000,
+  maxDirtyKeys: 1_000,
+  maxRetries: 3,
   reduce: (current, input, key) => ({
     id: key,
     username: input.username ?? current?.username ?? `user_${key}`,
@@ -24,6 +26,12 @@ export const ProfilePocket = definePocket<ProfileData, ProfileMutationInput>({
     };
   },
   onSync: syncProfileBatch,
+  onDeadLetter: (item, error) => {
+    console.error(
+      `[ProfilePocket] Dead-lettered key "${item.key}" after max retries:`,
+      error,
+    );
+  },
 });
 
 export const ProfileWake = {

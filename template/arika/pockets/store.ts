@@ -12,6 +12,7 @@ export interface PocketStoreOptions {
 export class PocketStore<TState> {
   private readonly entries = new Map<string, ClusterPocket<TState>>();
   private readonly dirtyKeys = new Set<string>();
+  private readonly retryCounts = new Map<string, number>();
   private readonly ttlMs?: number;
   private readonly maxEntries?: number;
 
@@ -58,6 +59,31 @@ export class PocketStore<TState> {
     }
   }
 
+  public getDirtyEntries(): PocketBatchItem<TState>[] {
+    const items: PocketBatchItem<TState>[] = [];
+    for (const key of this.dirtyKeys) {
+      const entry = this.entries.get(key);
+      if (entry) {
+        items.push({ key, data: entry.data });
+      }
+    }
+    return items;
+  }
+
+  public incrementRetry(key: string): number {
+    const next = (this.retryCounts.get(key) ?? 0) + 1;
+    this.retryCounts.set(key, next);
+    return next;
+  }
+
+  public clearRetry(key: string): void {
+    this.retryCounts.delete(key);
+  }
+
+  public getRetryCount(key: string): number {
+    return this.retryCounts.get(key) ?? 0;
+  }
+
   public extractBatch(keys: string[]): PocketBatchItem<TState>[] {
     const batch: PocketBatchItem<TState>[] = [];
     for (const key of keys) {
@@ -84,6 +110,7 @@ export class PocketStore<TState> {
         if (this.dirtyKeys.has(key)) continue;
         if (now - entry.lastAccessed >= this.ttlMs) {
           this.entries.delete(key);
+          this.retryCounts.delete(key);
           evicted++;
         }
       }
@@ -98,6 +125,7 @@ export class PocketStore<TState> {
         for (const [key] of cleanEntries) {
           if (this.entries.size <= this.maxEntries) break;
           this.entries.delete(key);
+          this.retryCounts.delete(key);
           evicted++;
         }
       }
@@ -116,5 +144,6 @@ export class PocketStore<TState> {
   public clear(): void {
     this.entries.clear();
     this.dirtyKeys.clear();
+    this.retryCounts.clear();
   }
 }

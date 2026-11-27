@@ -15,6 +15,7 @@ export interface ArikaOptions {
   syncIntervalMs?: number;
   syncJitterMs?: number;
   rpcTimeoutMs?: number;
+  walDir?: string;
   host?: string;
   keepAliveTimeout?: number;
   logger?: boolean;
@@ -31,6 +32,7 @@ export class Arika {
   private readonly syncIntervalMs: number;
   private readonly syncJitterMs: number;
   private readonly rpcTimeoutMs: number;
+  private readonly walDir?: string;
   private readonly host: string;
   private readonly keepAliveTimeout: number;
   private readonly logger: boolean;
@@ -40,6 +42,7 @@ export class Arika {
     this.syncIntervalMs = options.syncIntervalMs ?? 10_000;
     this.syncJitterMs = options.syncJitterMs ?? 500;
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? 5_000;
+    this.walDir = options.walDir;
     this.host = options.host ?? "0.0.0.0";
     this.keepAliveTimeout = options.keepAliveTimeout ?? 60_000;
     this.logger = options.logger ?? false;
@@ -172,6 +175,16 @@ export class Arika {
     });
     bridge.bindWorkerListener();
     pocketRuntime.bindTransport(bridge);
+
+    if (this.walDir) {
+      pocketRuntime.configureWal(this.walDir);
+      const recovered = pocketRuntime.recoverAll();
+      if (recovered > 0) {
+        console.log(
+          `[Department ${departmentId}] Recovered ${recovered} dirty pocket entries from WAL.`,
+        );
+      }
+    }
 
     const app = Fastify({
       logger: this.logger,

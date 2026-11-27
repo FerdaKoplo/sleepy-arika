@@ -5,6 +5,8 @@ export interface PocketInstance {
   readonly name: string;
   applyLocalMutate(key: string, input: unknown): Promise<unknown>;
   applyLocalGet(key: string): Promise<unknown>;
+  configureWal(walDir: string, departmentId: string): void;
+  recoverFromWal(): number;
   flush(fallbackDelegate?: ArikaSyncDelegate): Promise<number>;
   evict(): number;
   stats(): { size: number; dirty: number };
@@ -40,11 +42,14 @@ class LocalPocketTransport implements PocketTransport {
 }
 
 /**
- * Central coordinator encapsulating registered pockets and cluster transport binding.
+ * Central coordinator encapsulating registered pockets, WAL recovery,
+ * threshold notifications, and cluster transport binding.
  */
 export class PocketRuntime {
   private readonly pockets = new Map<string, PocketInstance>();
   private transport: PocketTransport = new LocalPocketTransport();
+  private walDir?: string;
+  private thresholdListener?: (pocketName: string) => void;
 
   public register(pocket: PocketInstance): void {
     const existing = this.pockets.get(pocket.name);
@@ -54,6 +59,9 @@ export class PocketRuntime {
       );
     }
     this.pockets.set(pocket.name, pocket);
+    if (this.walDir) {
+      pocket.configureWal(this.walDir, this.transport.getLocalDepartmentId());
+    }
   }
 
   public getPocket(name: string): PocketInstance | undefined {
@@ -66,10 +74,37 @@ export class PocketRuntime {
 
   public bindTransport(transport: PocketTransport): void {
     this.transport = transport;
+    if (this.walDir) {
+      this.configureWal(this.walDir);
+    }
   }
 
   public getTransport(): PocketTransport {
     return this.transport;
+  }
+
+  public configureWal(walDir: string): void {
+    this.walDir = walDir;
+    const deptId = this.transport.getLocalDepartmentId();
+    for (const pocket of this.pockets.values()) {
+      pocket.configureWal(walDir, deptId);
+    }
+  }
+
+  public recoverAll(): number {
+    let recovered = 0;
+    for (const pocket of this.pockets.values()) {
+      recovered += pocket.recoverFromWal();
+    }
+    return recovered;
+  }
+
+  public setThresholdListener(listener?: (pocketName: string) => void): void {
+    this.thresholdListener = listener;
+  }
+
+  public notifyDirtyThreshold(pocketName: string): void {
+    this.thresholdListener?.(pocketName);
   }
 
   public async handleRemoteMutate(
@@ -93,6 +128,15 @@ export class PocketRuntime {
       throw new Error(`Unknown pocket "${pocketName}" on target worker.`);
     }
     return pocket.applyLocalGet(key);
+  }
+
+  public async flushPocket(
+    pocketName: string,
+    fallbackDelegate?: ArikaSyncDelegate,
+  ): Promise<number> {
+    const pocket = this.pockets.get(pocketName);
+    if (!pocket) return 0;
+    return pocket.flush(fallbackDelegate);
   }
 
   public async flushAll(fallbackDelegate?: ArikaSyncDelegate): Promise<number> {
@@ -127,6 +171,8 @@ export class PocketRuntime {
       pocket.clear();
     }
     this.pockets.clear();
+    this.walDir = undefined;
+    this.thresholdListener = undefined;
     this.transport = new LocalPocketTransport();
   }
 }

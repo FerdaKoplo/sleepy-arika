@@ -8,7 +8,9 @@ import {
   searchProfileWhisper,
 } from "whispers/profile.whisper";
 
-const arika = new Arika();
+const arika = new Arika({
+  walDir: process.env["ARIKA_WAL_DIR"] || ".arika-wal",
+});
 
 arika
   .pockets([ProfilePocket])

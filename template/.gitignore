@@ -35,6 +35,7 @@ Icon?
 /arika-db-data
 /mysql-data
 /docker-data
+/.arika-wal
 
 /logs
 *.log

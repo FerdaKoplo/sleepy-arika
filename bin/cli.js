@@ -13,6 +13,7 @@ const SKIP_COPY_NAMES = new Set([
   "package-lock.json",
   "dist",
   "build",
+  ".arika-wal",
 ]);
 
 function scaffoldProject(projectDirectory) {
