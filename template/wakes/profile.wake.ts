@@ -1,23 +1,37 @@
-import { PocketAccessor } from "@arika/pockets/accessor";
-import { memoryBlocks, pendingSyncs } from "@arika/pockets/cluster";
-import { ClusterPocket } from "@arika/pockets/type";
-import { ArikaContext } from "@arika/tools/router";
-import { ProfileData } from "compartments/interfaces";
+import { definePocket } from "@arika/pockets/pocket";
+import { prisma } from "compartments/adapter";
+import { ProfileData, ProfileMutationInput } from "compartments/interfaces";
+import { syncProfileBatch } from "dreams/profile-sync.dream";
 
-export const profileAccessor = new PocketAccessor<ProfileData>();
+export const ProfilePocket = definePocket<ProfileData, ProfileMutationInput>({
+  name: "profile",
+  ttlMs: 5 * 60 * 1000,
+  maxEntries: 50_000,
+  reduce: (current, input, key) => ({
+    id: key,
+    username: input.username ?? current?.username ?? `user_${key}`,
+    actionsLogged: (current?.actionsLogged ?? 0) + (input.actionsLogged ?? 0),
+    lastActive: new Date(),
+  }),
+  load: async (key) => {
+    const existing = await prisma.profile.findUnique({ where: { id: key } });
+    if (!existing) return undefined;
+    return {
+      id: existing.id,
+      username: existing.username,
+      actionsLogged: existing.actionsLogged,
+      lastActive: existing.lastActive,
+    };
+  },
+  onSync: syncProfileBatch,
+});
 
 export const ProfileWake = {
-  syncClusteredProfile: (
-    userId: string,
-    username: string | undefined,
-    actionsLogged: number | undefined,
-    context: ArikaContext,
-  ) => {
-    return profileAccessor.mutate(userId, context, (current) => ({
-      id: userId,
-      username: username ?? (current?.username || "Unknown"),
-      actionsLogged: (current?.actionsLogged || 0) + (actionsLogged || 0),
-      lastActive: new Date(),
-    }));
+  recordActivity(userId: string, input: ProfileMutationInput) {
+    return ProfilePocket.mutate(userId, input);
+  },
+
+  getProfile(userId: string) {
+    return ProfilePocket.get(userId);
   },
 };

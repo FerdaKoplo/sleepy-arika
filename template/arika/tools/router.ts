@@ -1,16 +1,14 @@
-import { ArikaRing } from "@arika/pockets/ring";
-import { CacheMutatePayload } from "@arika/pockets/type";
-import {
+import type {
   FastifyReply,
   FastifyRequest,
-  RouteShorthandOptions,
   RouteGenericInterface,
+  RouteShorthandOptions,
 } from "fastify";
 
 export interface ArikaContext {
-  ring: ArikaRing;
-  departmentId: string;
-  forwardCacheMutate: (targetId: string, payload: CacheMutatePayload) => void;
+  readonly departmentId: string;
+  readonly workerCount: number;
+  ownerOf(key: string): string;
 }
 
 export interface ArikaWhisper<
@@ -28,6 +26,6 @@ export interface ArikaWhisper<
 
 export function defineWhisper<
   T extends RouteGenericInterface = RouteGenericInterface,
->(whisper: ArikaWhisper<T>) {
+>(whisper: ArikaWhisper<T>): ArikaWhisper<T> {
   return whisper;
 }

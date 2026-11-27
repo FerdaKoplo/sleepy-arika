@@ -4,11 +4,9 @@ import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 
 const pool = new Pool({
-  host: "127.0.0.1",
-  port: 5432,
-  user: "admin",
-  password: "password",
-  database: "arika-db",
+  connectionString:
+    process.env["DATABASE_URL"] ||
+    "postgresql://admin:password@127.0.0.1:5432/arika-db",
   max: 5,
 });
 

@@ -1,25 +1,59 @@
 import cluster from "node:cluster";
 import os from "node:os";
 import process from "node:process";
-import Fastify, { FastifyRequest, FastifyReply } from "fastify";
-import {
-  sendToWorker,
-  sendToPrimary,
-  onPrimaryMessage,
-  onWorkerMessage,
-} from "./bridge";
-import { ArikaContext, ArikaWhisper } from "./router";
-import { ArikaRing } from "@arika/pockets/ring";
-import { flushPendingSyncs } from "@arika/sleeves/worker";
-import { memoryBlocks, pendingSyncs } from "@arika/pockets/cluster";
-import { emptyingPocket } from "@arika/sleeves/instruction";
-import { ArikaSyncDelegate, CacheMutatePayload } from "@arika/pockets/type";
+import Fastify, { FastifyReply, FastifyRequest } from "fastify";
+import { ArikaRing } from "../pockets/ring";
+import { pocketRuntime, type PocketInstance } from "../pockets/runtime";
+import type { ArikaSyncDelegate } from "../pockets/type";
+import { bindGracefulShutdown } from "../sleeves/instruction";
+import { SyncScheduler } from "../sleeves/worker";
+import { bindPrimaryRouter, ClusterBridge } from "./bridge";
+import type { ArikaContext, ArikaWhisper } from "./router";
+
+export interface ArikaOptions {
+  workers?: number;
+  syncIntervalMs?: number;
+  syncJitterMs?: number;
+  rpcTimeoutMs?: number;
+  host?: string;
+  keepAliveTimeout?: number;
+  logger?: boolean;
+}
 
 export class Arika {
   private whisperList: ArikaWhisper[] = [];
-  private serviceRoutines: (() => Promise<void> | void)[] = [];
-  private syncIntervalMs: number = 10000;
+  private serviceRoutines: Array<() => Promise<void> | void> = [];
+  private shutdownHooks: Array<() => Promise<void> | void> = [];
+  private registeredPockets: PocketInstance[] = [];
   private syncDelegate?: ArikaSyncDelegate;
+
+  private readonly workerCount: number;
+  private readonly syncIntervalMs: number;
+  private readonly syncJitterMs: number;
+  private readonly rpcTimeoutMs: number;
+  private readonly host: string;
+  private readonly keepAliveTimeout: number;
+  private readonly logger: boolean;
+
+  constructor(options: ArikaOptions = {}) {
+    this.workerCount = Math.max(1, options.workers ?? os.cpus().length);
+    this.syncIntervalMs = options.syncIntervalMs ?? 10_000;
+    this.syncJitterMs = options.syncJitterMs ?? 500;
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? 5_000;
+    this.host = options.host ?? "0.0.0.0";
+    this.keepAliveTimeout = options.keepAliveTimeout ?? 60_000;
+    this.logger = options.logger ?? false;
+  }
+
+  public pockets(pockets: PocketInstance[]): this {
+    for (const pocket of pockets) {
+      if (!this.registeredPockets.includes(pocket)) {
+        this.registeredPockets.push(pocket);
+        pocketRuntime.register(pocket);
+      }
+    }
+    return this;
+  }
 
   public onSync(delegate: ArikaSyncDelegate): this {
     this.syncDelegate = delegate;
@@ -31,90 +65,152 @@ export class Arika {
     return this;
   }
 
-  public dream(services: (() => Promise<void> | void)[]): this {
+  public dream(services: Array<() => Promise<void> | void>): this {
     this.serviceRoutines = services;
     return this;
   }
 
+  public onShutdown(hook: () => Promise<void> | void): this {
+    this.shutdownHooks.push(hook);
+    return this;
+  }
+
   public wake(port: number): void {
-    const numCores = os.cpus().length;
-    const workerIds = Array.from({ length: numCores }, (_, i) =>
-      (i + 1).toString(),
+    const departmentIds = Array.from({ length: this.workerCount }, (_, i) =>
+      String(i + 1),
     );
-    const ring = new ArikaRing(workerIds);
+    const ring = new ArikaRing(departmentIds);
 
     if (cluster.isPrimary) {
-      console.log(` Arika is waking. Spawning ${numCores} departments...`);
+      this.startPrimary(departmentIds);
+    } else {
+      void this.startWorker(port, ring);
+    }
+  }
 
-      for (let i = 0; i < numCores; i++) {
-        cluster.fork();
+  private startPrimary(departmentIds: string[]): void {
+    // Use V8 structured clone serialization so Date/Map/Buffer values preserve types over IPC.
+    cluster.setupPrimary({ serialization: "advanced" });
+
+    console.log(
+      `Arika is waking. Spawning ${this.workerCount} departments...`,
+    );
+
+    const departmentWorkers = new Map<string, cluster.Worker>();
+    const workerToDepartment = new Map<number, string>();
+    let isShuttingDown = false;
+
+    const forkDepartment = (departmentId: string) => {
+      const worker = cluster.fork({ ARIKA_DEPARTMENT_ID: departmentId });
+      departmentWorkers.set(departmentId, worker);
+      workerToDepartment.set(worker.id, departmentId);
+    };
+
+    for (const departmentId of departmentIds) {
+      forkDepartment(departmentId);
+    }
+
+    bindPrimaryRouter(departmentWorkers);
+
+    cluster.on("exit", (worker: cluster.Worker) => {
+      const departmentId = workerToDepartment.get(worker.id);
+      workerToDepartment.delete(worker.id);
+
+      if (departmentId && departmentWorkers.get(departmentId) === worker) {
+        departmentWorkers.delete(departmentId);
       }
 
-      onPrimaryMessage((msg) => {
-        if (msg.type === "FORWARD_CACHE_MUTATE") {
-          const targetWorker = cluster.workers?.[msg.targetId];
-          if (targetWorker) {
-            sendToWorker(targetWorker, msg.payload);
-          }
+      if (isShuttingDown) {
+        if (departmentWorkers.size === 0) {
+          process.exit(0);
         }
-      });
+        return;
+      }
 
-      cluster.on("exit", (worker: cluster.Worker) => {
-        const pid = worker.process.pid || "Unknown";
-        console.log(`Worker ${pid} died. Forking a replacement...`);
-        cluster.fork();
-      });
-    } else {
-      const app = Fastify({ logger: false, keepAliveTimeout: 60000 });
+      if (departmentId) {
+        console.log(
+          `Department ${departmentId} (pid ${worker.process.pid ?? "Unknown"}) died. Respawning into slot ${departmentId}...`,
+        );
+        forkDepartment(departmentId);
+      }
+    });
 
-      const myDepartmentId = cluster.worker?.id.toString() || "0";
+    const initiatePrimaryShutdown = (signal: string) => {
+      if (isShuttingDown) return;
+      isShuttingDown = true;
+      console.log(
+        `\n[${signal}] Primary waiting for ${departmentWorkers.size} departments to flush and sleep...`,
+      );
 
-      setInterval(() => {
-        flushPendingSyncs(this.syncDelegate).catch(console.error);
-      }, this.syncIntervalMs);
+      for (const worker of departmentWorkers.values()) {
+        if (worker.isConnected()) {
+          worker.kill(signal);
+        }
+      }
 
-      onWorkerMessage((payload) => {
-        memoryBlocks.set(payload.key, {
-          data: payload.data,
-          lastAccessed: Date.now(),
-        });
-        pendingSyncs.add(payload.key);
-      });
+      const forceTimer = setTimeout(() => {
+        console.error(`Primary shutdown timed out. Forcing exit.`);
+        process.exit(1);
+      }, 15_000);
+      forceTimer.unref();
+    };
 
-      process.on("SIGINT", () => emptyingPocket("SIGINT"));
-      process.on("SIGTERM", () => emptyingPocket("SIGTERM"));
+    process.on("SIGINT", () => initiatePrimaryShutdown("SIGINT"));
+    process.on("SIGTERM", () => initiatePrimaryShutdown("SIGTERM"));
+  }
 
-      Promise.all(this.serviceRoutines.map((service) => service())).then(() => {
-        this.whisperList.forEach((whisper) => {
-          app.route({
-            method: whisper.method,
-            url: whisper.url,
-            ...whisper.options,
-            handler: async (request: FastifyRequest, reply: FastifyReply) => {
-              const context: ArikaContext = {
-                ring,
-                departmentId: myDepartmentId,
-                forwardCacheMutate: (
-                  targetId: string,
-                  payload: CacheMutatePayload,
-                ) => {
-                  sendToPrimary({
-                    type: "FORWARD_CACHE_MUTATE",
-                    targetId,
-                    payload,
-                  });
-                },
-              };
+  private async startWorker(port: number, ring: ArikaRing): Promise<void> {
+    const departmentId =
+      process.env.ARIKA_DEPARTMENT_ID || cluster.worker?.id.toString() || "1";
 
-              return whisper.handler(request, reply, context);
-            },
-          });
-        });
+    const bridge = new ClusterBridge({
+      ring,
+      departmentId,
+      workerCount: this.workerCount,
+      rpcTimeoutMs: this.rpcTimeoutMs,
+      runtime: pocketRuntime,
+    });
+    bridge.bindWorkerListener();
+    pocketRuntime.bindTransport(bridge);
 
-        app.listen({ port, host: "0.0.0.0" }).then(() => {
-          console.log(`[ ${myDepartmentId}] Dreaming on port ${port}`);
-        });
+    const app = Fastify({
+      logger: this.logger,
+      keepAliveTimeout: this.keepAliveTimeout,
+    });
+
+    const scheduler = new SyncScheduler({
+      intervalMs: this.syncIntervalMs,
+      jitterMs: this.syncJitterMs,
+      runtime: pocketRuntime,
+      fallbackDelegate: this.syncDelegate,
+    });
+
+    bindGracefulShutdown({
+      close: () => app.close(),
+      scheduler,
+      onShutdownHooks: this.shutdownHooks,
+    });
+
+    await Promise.all(this.serviceRoutines.map((service) => service()));
+
+    for (const whisper of this.whisperList) {
+      app.route({
+        method: whisper.method,
+        url: whisper.url,
+        ...whisper.options,
+        handler: async (request: FastifyRequest, reply: FastifyReply) => {
+          const context: ArikaContext = {
+            departmentId,
+            workerCount: this.workerCount,
+            ownerOf: (key: string) => bridge.resolveOwner(key),
+          };
+          return whisper.handler(request, reply, context);
+        },
       });
     }
+
+    scheduler.start();
+    await app.listen({ port, host: this.host });
+    console.log(`[Department ${departmentId}] Dreaming on port ${port}`);
   }
 }

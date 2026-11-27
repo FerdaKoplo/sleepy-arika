@@ -1,15 +1,8 @@
-# She was sleeping, i need to wake her up 
+# She was sleeping, I needed to wake her up (`arika-bench`)
 
-A high-performance backend architecture experiment comparing traditional synchronous database writes against a RAM-based **write-behind memory cluster**. 
+A high-performance **write-behind memory cluster** backend framework and CLI scaffolder (`call-arika`) built on **Fastify + TypeScript + Prisma + Node.js `cluster`**.
 
-This repository demonstrates how shifting active user state into memory before lazily syncing it to a database can eliminate disk I/O bottlenecks and drastically reduce latency spikes under heavy load.
-
-
-## The Struggle : Waking Up Arika
-
-Arika is a hardworking, but chronically sleepy student. When tasked with logging massive amounts of user traffic, her default method was to write every single action down in her heavy, slow physical notebook (MySQL Disk I/O). Under the pressure of 12,000 continuous requests, she started falling asleep at her desk, leading to massive 220ms lag spikes.
-
-As her instructor, I had to find a way to wake her up. 
+Instead of blocking API requests on disk-bound database transactions, Arika partitions active domain state across CPU cores using consistent hashing (`ArikaRing`), executes mutations in `O(1)` RAM on the owning core, and batches dirty records asynchronously to your database in the background.
 
 <p align="center">
   <img src="./assets/arika.png" width="250" alt="Sleepy Arika (220ms latency)">
@@ -17,40 +10,40 @@ As her instructor, I had to find a way to wake her up.
   <img src="./assets/arika-pouty.png" width="250" alt="Overclocked Arika (2ms latency)">
 </p>
 
-By taking away her physical notebook and forcing her to hold active data directly in her short-term memory (RAM), Arika became entirely immune to disk fatigue. She might be pouting about the strict new workflow, but with a background worker quietly handling the database syncs for her, she easily handles 100 concurrent users with a flawless 2ms response time.
+---
 
+## Architecture & Core Layers
 
-## Architecture
+Arika encapsulates cluster orchestration, memory partitioning, and background persistence inside `arika/` so application code stays clean across three domain layers:
 
-The project is split into two distinct API routes to test performance side-by-side:
+| Layer | Folder | Responsibility |
+| :--- | :--- | :--- |
+| **Whispers** | `whispers/` | Fastify routes & JSON schema validation (`defineWhisper`, `skimNotebook`) |
+| **Wakes** | `wakes/` | Domain controllers backed by encapsulated `Pocket` partitions (`definePocket`) |
+| **Dreams** | `dreams/` | Async batch persistence delegates flushed by background workers |
+| **Compartments** | `compartments/` | Database adapter (`prisma`) and shared domain interfaces |
 
-### 1. Sleepy Arika (`/api/unclustered`)
-The conventional approach. Every incoming request waits for a `prisma.$transaction` to hit the MySQL disk and confirm the write before responding to the user.
-* **Stack:** Express -> Prisma MariaDB Adapter -> MySQL through docker 
+### How the Encapsulated Cores Work (`arika/`)
 
-### 2. Awake Arika (`/api/clustered`)
-The write-behind cluster. Requests interact exclusively with RAM.
-* **`pockets/`**: Active user state is held in a strongly-typed TypeScript `Map()` for instant, zero-latency `O(1)` reads and writes.
-* **`sleeves/`**: A background worker asynchronously flushes "dirty" memory blocks to the MySQL database on a set interval.
+1. **`@arika/pockets` (Memory & Partitioning Core)**
+   - **`ArikaRing`**: Consistent hash ring (150 virtual replicas per worker) mapping any key to a deterministic worker department.
+   - **`PocketStore`**: Isolated per-pocket `Map` + dirty-key `Set` with TTL/capacity eviction for clean entries (dirty entries waiting for DB sync are never evicted).
+   - **`Pocket` / `PocketRuntime`**: `await pocket.mutate(key, input)` and `await pocket.get(key)` automatically run in local RAM if the current worker owns `key`, or transparently forward an IPC RPC to the owning worker core—preventing cross-worker state overwrites. Supports optional `load(key)` read-through with per-key coalescing.
 
-### The Background Worker (`flushPendingSyncs`)
-Instead of saving data during a frantic API request, the worker runs quietly on a 10-second timer:
-1. **Checks the To-Do List:** Looks at `pendingSyncs` to see if any user profiles were modified.
-2. **Gathers the Data:** Temporarily clears the list and reaches into Arika's pockets to grab the latest state.
-3. **The Big Batch Save:** Bundles all updates into a single, highly efficient `prisma.$transaction` and saves them to MySQL all at once.
-4. **The Failsafe:** If the database goes offline, the worker catches the error, puts everyone back on the to-do list, and simply tries again 10 seconds later.
+2. **`@arika/sleeves` (Background Sync & Shutdown Core)**
+   - **`SyncScheduler`**: Periodically flushes dirty keys with re-entrancy locking, per-worker jitter, and automatic retry re-queueing if the database is temporarily unavailable.
+   - **`emptyingPocket`**: Graceful `SIGINT` / `SIGTERM` handler that closes the HTTP server, stops timers, flushes all dirty pockets to the database, and runs `.onShutdown()` teardown hooks (such as `prisma.$disconnect()`).
 
+3. **`@arika/tools` (Cluster Loom, IPC Bridge, Router & Pagination)**
+   - **`Arika` (`loom.ts`)**: Spawns one worker per CPU core using stable logical department slots so crashed workers respawn into their exact hash-ring slot.
+   - **`ClusterBridge` (`bridge.ts`)**: Typed primary-routed IPC RPC layer using V8 structured clone serialization.
+   - **`skimNotebook` (`pagination.ts`)**: Safe Prisma pagination helper with bounded `page`/`limit` and configurable case-sensitivity.
+
+---
 
 ## Load Testing & Benchmarks
 
-The APIs were stress-tested using Postman's Collection Runner to simulate a high-traffic environment. 
-
-**Methodology:**
-* **Concurrency:** 100 Virtual Users
-* **Duration:** 2 Minutes sustained load
-* **Payload:** Simple user profile updates (incrementing `actionsLogged`)
-
-### The Results
+In the original side-by-side Postman benchmark (100 concurrent virtual users for 2 minutes incrementing `actionsLogged`):
 
 <p align="center">
   <img src="./assets/results/unclustered_result.png" width="45%" alt="Standard API Postman Results">
@@ -61,47 +54,41 @@ The APIs were stress-tested using Postman's Collection Runner to simulate a high
 | Performance Metric | Sleepy Arika (Direct DB) | Awake Arika (Memory Cluster) |
 | :--- | :--- | :--- |
 | **Total Requests** | 12,134 | **12,464** |
-| **Average Response**| 13 ms | **2 ms** |
+| **Average Response** | 13 ms | **2 ms** |
 | **P95 (95% of traffic)** | 20 ms | **3 ms** |
 | **P99 (Worst 1%)** | 220 ms | **9 ms** |
 
-### Key Takeaways
-* **Eliminated the Bottleneck:** Under sustained pressure, the traditional connection pool choked on the top 1% of requests, queuing for up to 220ms. The memory cluster absorbed the same pressure in just 9ms.
-* **The Worker "Blip":** A microscopic fraction of clustered requests hit a max response time of 185ms. This represents the exact 10-second interval where the background worker briefly utilizes the event loop to execute the bulk database transaction, proving the sync operates without crippling the main thread.
+---
 
+## Getting Started
 
-## Your Turn to Wake Her Up 
+### Scaffold a New Project
 
-### Setup Instructions
+```bash
+npx call-arika my-arika-app
+# or non-interactively:
+npx call-arika my-arika-app --db mysql   # mysql | postgres | mongo
+```
 
-1. **Install Dependencies**
-   ```bash
-   npm install
-   ```
+Then inside the generated project:
 
-2. **Start the Database**
-   Spin up the MySQL container using Docker Compose:
+```bash
+cd my-arika-app
+npm install
+docker compose up -d
+npx prisma generate && npx prisma db push
+npm run dev
+```
 
-   ```bash
-   docker compose up -d
-   ```
+### Example Endpoints (Default Port `3005`)
 
-3. **Configure the Environment**
-   Generate the Prisma Client and push the table structure to MySQL:
+- `GET /api/health` — Returns worker department ID and active worker count.
+- `POST /api/clustered/profile/:id` — Updates a profile in RAM on the owning core (`{ "username": "arika", "actionsLogged": 1 }`).
+- `GET /api/clustered/profile/:id` — Reads a profile from RAM (with DB read-through on cache miss).
+- `GET /api/profiles?page=1&limit=5&search=arika` — Paginated database search.
 
-   ```bash
-   DATABASE_URL="mysql://admin:password@127.0.0.1:3306/arika-db"
-   ```
+### Running Tests in This Repo
 
-4. **Push the Schema**
-   Generate the Prisma Client and push the table structure to MySQL:
-   ```bash 
-   npx prisma db push
-   ```
-
-5. **Run the Server** 
-   Start the development server (runs on port 3005):
-
-   ```bash
-   npm run dev
-   ```
+```bash
+npm test
+```

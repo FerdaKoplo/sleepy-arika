@@ -1,16 +1,14 @@
-import { ArikaSyncDelegate } from "@arika/pockets/type";
+import { PocketBatchItem } from "@arika/pockets/type";
 import { prisma } from "compartments/adapter";
 import { ProfileData } from "compartments/interfaces";
-import { profileAccessor } from "wakes/profile.wake";
 
-export const ProfileSyncDream: ArikaSyncDelegate = async (
-  keysToSync,
-  memory,
-) => {
-  const batch = profileAccessor.extractBatch(keysToSync, memory);
+export async function syncProfileBatch(
+  batch: PocketBatchItem<ProfileData>[],
+): Promise<void> {
+  if (batch.length === 0) return;
 
-  const syncOperations = batch.map(({ key, data }) => {
-    return prisma.profile.upsert({
+  const syncOperations = batch.map(({ key, data }) =>
+    prisma.profile.upsert({
       where: { id: key },
       update: {
         username: data.username,
@@ -21,10 +19,8 @@ export const ProfileSyncDream: ArikaSyncDelegate = async (
         username: data.username,
         actionsLogged: data.actionsLogged,
       },
-    });
-  });
+    }),
+  );
 
-  if (syncOperations.length > 0) {
-    await prisma.$transaction(syncOperations);
-  }
-};
+  await prisma.$transaction(syncOperations);
+}

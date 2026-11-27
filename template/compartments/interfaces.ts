@@ -5,7 +5,16 @@ export interface ProfileData {
   lastActive: Date;
 }
 
+export interface ProfileMutationInput {
+  username?: string;
+  actionsLogged?: number;
+}
+
 export interface ProfileSchema {
   Params: { id: string };
-  Body: { username?: string; actionsLogged?: number };
+  Body: ProfileMutationInput;
+}
+
+export interface ProfileParamsSchema {
+  Params: { id: string };
 }

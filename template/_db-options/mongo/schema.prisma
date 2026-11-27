@@ -4,10 +4,11 @@ generator client {
 
 datasource db {
   provider = "mongodb"
+  url      = env("DATABASE_URL")
 }
 
 model Profile {
-  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  id            String   @id @map("_id")
   username      String   @unique
   actionsLogged Int      @default(0)
   lastActive    DateTime @updatedAt

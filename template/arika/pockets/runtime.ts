@@ -1,0 +1,134 @@
+import { ArikaRing } from "./ring";
+import type { ArikaSyncDelegate, PocketTransport } from "./type";
+
+export interface PocketInstance {
+  readonly name: string;
+  applyLocalMutate(key: string, input: unknown): Promise<unknown>;
+  applyLocalGet(key: string): Promise<unknown>;
+  flush(fallbackDelegate?: ArikaSyncDelegate): Promise<number>;
+  evict(): number;
+  stats(): { size: number; dirty: number };
+  clear(): void;
+}
+
+class LocalPocketTransport implements PocketTransport {
+  private readonly ring = new ArikaRing(["1"]);
+
+  public resolveOwner(key: string): string {
+    return this.ring.getNodeKey(key) || "1";
+  }
+
+  public isLocalOwner(_key: string): boolean {
+    return true;
+  }
+
+  public getLocalDepartmentId(): string {
+    return "1";
+  }
+
+  public getWorkerCount(): number {
+    return 1;
+  }
+
+  public async mutateRemote<TState, TInput>(): Promise<TState> {
+    throw new Error("Remote IPC mutate called in local transport mode.");
+  }
+
+  public async getRemote<TState>(): Promise<TState | undefined> {
+    throw new Error("Remote IPC get called in local transport mode.");
+  }
+}
+
+/**
+ * Central coordinator encapsulating registered pockets and cluster transport binding.
+ */
+export class PocketRuntime {
+  private readonly pockets = new Map<string, PocketInstance>();
+  private transport: PocketTransport = new LocalPocketTransport();
+
+  public register(pocket: PocketInstance): void {
+    const existing = this.pockets.get(pocket.name);
+    if (existing && existing !== pocket) {
+      throw new Error(
+        `Pocket "${pocket.name}" is already registered. Each pocket must have a unique name.`,
+      );
+    }
+    this.pockets.set(pocket.name, pocket);
+  }
+
+  public getPocket(name: string): PocketInstance | undefined {
+    return this.pockets.get(name);
+  }
+
+  public listPockets(): PocketInstance[] {
+    return Array.from(this.pockets.values());
+  }
+
+  public bindTransport(transport: PocketTransport): void {
+    this.transport = transport;
+  }
+
+  public getTransport(): PocketTransport {
+    return this.transport;
+  }
+
+  public async handleRemoteMutate(
+    pocketName: string,
+    key: string,
+    input: unknown,
+  ): Promise<unknown> {
+    const pocket = this.pockets.get(pocketName);
+    if (!pocket) {
+      throw new Error(`Unknown pocket "${pocketName}" on target worker.`);
+    }
+    return pocket.applyLocalMutate(key, input);
+  }
+
+  public async handleRemoteGet(
+    pocketName: string,
+    key: string,
+  ): Promise<unknown> {
+    const pocket = this.pockets.get(pocketName);
+    if (!pocket) {
+      throw new Error(`Unknown pocket "${pocketName}" on target worker.`);
+    }
+    return pocket.applyLocalGet(key);
+  }
+
+  public async flushAll(fallbackDelegate?: ArikaSyncDelegate): Promise<number> {
+    let totalFlushed = 0;
+    const errors: unknown[] = [];
+
+    for (const pocket of this.pockets.values()) {
+      try {
+        totalFlushed += await pocket.flush(fallbackDelegate);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
+    if (errors.length > 0) {
+      throw errors[0];
+    }
+
+    return totalFlushed;
+  }
+
+  public evictAll(): number {
+    let totalEvicted = 0;
+    for (const pocket of this.pockets.values()) {
+      totalEvicted += pocket.evict();
+    }
+    return totalEvicted;
+  }
+
+  public reset(): void {
+    for (const pocket of this.pockets.values()) {
+      pocket.clear();
+    }
+    this.pockets.clear();
+    this.transport = new LocalPocketTransport();
+  }
+}
+
+export const pocketRuntime = new PocketRuntime();

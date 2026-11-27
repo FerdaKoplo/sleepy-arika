@@ -1,13 +1,13 @@
 {
   "name": "arika-bench",
   "version": "1.0.0",
-  "description": "A high-performance backend architecture experiment comparing traditional synchronous database writes against a RAM-based **write-behind memory cluster**.",
-  "main": "index.js",
+  "description": "High-performance write-behind memory cluster backend boilerplate and benchmark.",
+  "main": "bin/cli.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --import ./tests/ts-resolve.mjs --test tests/*.test.ts"
   },
   "bin": {
-    "create-arika": "./bin/cli.js"
+    "call-arika": "./bin/cli.js"
   },
   "repository": {
     "type": "git",

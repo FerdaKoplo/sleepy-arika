@@ -1,4 +1,2 @@
-import { ClusterPocket } from "./type";
-
-export const memoryBlocks = new Map<string, ClusterPocket>();
-export const pendingSyncs = new Set<string>();
+export { PocketRuntime, pocketRuntime } from "./runtime";
+export type { PocketInstance } from "./runtime";

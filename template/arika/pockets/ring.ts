@@ -1,19 +1,20 @@
 export class ArikaRing {
-  private virtualReplicas: number;
+  private readonly virtualReplicas: number;
   private ring: number[];
-  private nodeMap: Map<number, string>;
+  private readonly nodeMap: Map<number, string>;
+  private readonly nodes: Set<string>;
 
   constructor(nodes: string[], virtualReplicas = 150) {
     this.virtualReplicas = virtualReplicas;
     this.ring = [];
     this.nodeMap = new Map();
+    this.nodes = new Set();
 
     nodes.forEach((node) => this.addNode(node));
   }
 
   private hash(key: string): number {
     let h = 0;
-    // black magic, i dont even know what this is does actually stil learning though
     for (let i = 0; i < key.length; i++) {
       let k = key.charCodeAt(i);
       k = Math.imul(k, 0xcc9e2d51);
@@ -33,15 +34,36 @@ export class ArikaRing {
     return h >>> 0;
   }
 
-  public addNode(node: string) {
+  public addNode(node: string): void {
+    if (this.nodes.has(node)) return;
+    this.nodes.add(node);
+
     for (let i = 0; i < this.virtualReplicas; i++) {
-      const virtualKey = `${node}:replica:${i}`;
-      const position = this.hash(virtualKey);
+      let position = this.hash(`${node}:replica:${i}`);
+      while (this.nodeMap.has(position)) {
+        position = (position + 1) >>> 0;
+      }
 
       this.ring.push(position);
       this.nodeMap.set(position, node);
     }
     this.ring.sort((a, b) => a - b);
+  }
+
+  public removeNode(node: string): void {
+    if (!this.nodes.has(node)) return;
+    this.nodes.delete(node);
+
+    for (const [position, mappedNode] of this.nodeMap.entries()) {
+      if (mappedNode === node) {
+        this.nodeMap.delete(position);
+      }
+    }
+    this.ring = Array.from(this.nodeMap.keys()).sort((a, b) => a - b);
+  }
+
+  public getNodes(): string[] {
+    return Array.from(this.nodes);
   }
 
   public getNodeKey(key: string): string {
@@ -52,7 +74,7 @@ export class ArikaRing {
     let targetIndex = 0;
 
     while (low <= high) {
-      const mid = Math.floor((low + high) / 2);
+      const mid = (low + high) >>> 1;
       if (this.ring[mid] >= position) {
         targetIndex = mid;
         high = mid - 1;

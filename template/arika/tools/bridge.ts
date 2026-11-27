@@ -1,44 +1,243 @@
-import process from "node:process";
 import cluster from "node:cluster";
-import {
-  CacheMutatePayload,
-  ForwardCacheMutateMessage,
-} from "@arika/pockets/type";
+import crypto from "node:crypto";
+import process from "node:process";
+import type { ArikaRing } from "../pockets/ring";
+import { pocketRuntime, type PocketRuntime } from "../pockets/runtime";
+import type { ArikaIpcMessage, PocketTransport } from "../pockets/type";
 
-export function sendToPrimary(message: ForwardCacheMutateMessage): void {
+interface PendingRpc {
+  resolve: (value: unknown) => void;
+  reject: (reason: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Encapsulates worker-to-worker RPC over Node cluster IPC.
+ * Calls targeting the current worker execute directly in RAM without IPC overhead.
+ */
+export class ClusterBridge implements PocketTransport {
+  private readonly ring: ArikaRing;
+  private readonly departmentId: string;
+  private readonly workerCount: number;
+  private readonly rpcTimeoutMs: number;
+  private readonly runtime: PocketRuntime;
+  private readonly pending = new Map<string, PendingRpc>();
+  private bound = false;
+
+  constructor(options: {
+    ring: ArikaRing;
+    departmentId: string;
+    workerCount: number;
+    rpcTimeoutMs?: number;
+    runtime?: PocketRuntime;
+  }) {
+    this.ring = options.ring;
+    this.departmentId = options.departmentId;
+    this.workerCount = options.workerCount;
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? 5000;
+    this.runtime = options.runtime ?? pocketRuntime;
+  }
+
+  public resolveOwner(key: string): string {
+    return this.ring.getNodeKey(key) || this.departmentId;
+  }
+
+  public isLocalOwner(key: string): boolean {
+    return this.resolveOwner(key) === this.departmentId;
+  }
+
+  public getLocalDepartmentId(): string {
+    return this.departmentId;
+  }
+
+  public getWorkerCount(): number {
+    return this.workerCount;
+  }
+
+  public bindWorkerListener(): void {
+    if (this.bound) return;
+    this.bound = true;
+
+    process.on("message", (raw: unknown) => {
+      if (!isArikaIpcMessage(raw)) return;
+      void this.handleWorkerMessage(raw);
+    });
+  }
+
+  private async handleWorkerMessage(msg: ArikaIpcMessage): Promise<void> {
+    if (msg.type === "ARIKA_RPC_RESPONSE") {
+      const pending = this.pending.get(msg.requestId);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pending.delete(msg.requestId);
+
+      if (msg.ok) {
+        pending.resolve(msg.data);
+      } else {
+        pending.reject(new Error(msg.error || "Remote pocket RPC failed"));
+      }
+      return;
+    }
+
+    if (msg.type === "ARIKA_RPC_MUTATE") {
+      try {
+        const result = await this.runtime.handleRemoteMutate(
+          msg.pocketName,
+          msg.key,
+          msg.input,
+        );
+        sendIpcToPrimary({
+          type: "ARIKA_RPC_RESPONSE",
+          requestId: msg.requestId,
+          targetDepartment: msg.sourceDepartment,
+          ok: true,
+          data: result,
+        });
+      } catch (err) {
+        sendIpcToPrimary({
+          type: "ARIKA_RPC_RESPONSE",
+          requestId: msg.requestId,
+          targetDepartment: msg.sourceDepartment,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    if (msg.type === "ARIKA_RPC_GET") {
+      try {
+        const result = await this.runtime.handleRemoteGet(
+          msg.pocketName,
+          msg.key,
+        );
+        sendIpcToPrimary({
+          type: "ARIKA_RPC_RESPONSE",
+          requestId: msg.requestId,
+          targetDepartment: msg.sourceDepartment,
+          ok: true,
+          data: result,
+        });
+      } catch (err) {
+        sendIpcToPrimary({
+          type: "ARIKA_RPC_RESPONSE",
+          requestId: msg.requestId,
+          targetDepartment: msg.sourceDepartment,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  public mutateRemote<TState, TInput>(
+    pocketName: string,
+    key: string,
+    input: TInput,
+  ): Promise<TState> {
+    const targetDepartment = this.resolveOwner(key);
+    return this.sendRpc<TState>({
+      type: "ARIKA_RPC_MUTATE",
+      requestId: crypto.randomUUID(),
+      sourceDepartment: this.departmentId,
+      targetDepartment,
+      pocketName,
+      key,
+      input,
+    });
+  }
+
+  public getRemote<TState>(
+    pocketName: string,
+    key: string,
+  ): Promise<TState | undefined> {
+    const targetDepartment = this.resolveOwner(key);
+    return this.sendRpc<TState | undefined>({
+      type: "ARIKA_RPC_GET",
+      requestId: crypto.randomUUID(),
+      sourceDepartment: this.departmentId,
+      targetDepartment,
+      pocketName,
+      key,
+    });
+  }
+
+  private sendRpc<TResult>(
+    message: Extract<
+      ArikaIpcMessage,
+      { type: "ARIKA_RPC_MUTATE" | "ARIKA_RPC_GET" }
+    >,
+  ): Promise<TResult> {
+    if (!process.send) {
+      return Promise.reject(
+        new Error("ClusterBridge cannot send IPC outside a worker process."),
+      );
+    }
+
+    return new Promise<TResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(message.requestId);
+        reject(
+          new Error(
+            `Pocket RPC "${message.pocketName}" to department ${message.targetDepartment} timed out after ${this.rpcTimeoutMs}ms`,
+          ),
+        );
+      }, this.rpcTimeoutMs);
+      timer.unref?.();
+
+      this.pending.set(message.requestId, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+
+      sendIpcToPrimary(message);
+    });
+  }
+}
+
+export function sendIpcToPrimary(message: ArikaIpcMessage): void {
   if (process.send) {
     process.send(message);
   }
 }
 
-export function sendToWorker(
-  worker: cluster.Worker,
-  payload: CacheMutatePayload,
+export function bindPrimaryRouter(
+  departmentWorkers: Map<string, cluster.Worker>,
 ): void {
-  worker.send(payload);
-}
+  cluster.on("message", (sourceWorker: cluster.Worker, raw: unknown) => {
+    if (!isArikaIpcMessage(raw)) return;
 
-export function onWorkerMessage(
-  handler: (payload: CacheMutatePayload) => void,
-): void {
-  process.on("message", (message: unknown) => {
+    const targetWorker = departmentWorkers.get(raw.targetDepartment);
+    if (targetWorker && targetWorker.isConnected()) {
+      targetWorker.send(raw);
+      return;
+    }
+
+    // Fail fast back to caller if the target department worker is currently respawning.
     if (
-      typeof message === "object" &&
-      message !== null &&
-      "key" in message &&
-      "data" in message
+      (raw.type === "ARIKA_RPC_MUTATE" || raw.type === "ARIKA_RPC_GET") &&
+      sourceWorker.isConnected()
     ) {
-      handler(message as CacheMutatePayload);
+      sourceWorker.send({
+        type: "ARIKA_RPC_RESPONSE",
+        requestId: raw.requestId,
+        targetDepartment: raw.sourceDepartment,
+        ok: false,
+        error: `Target department ${raw.targetDepartment} is unavailable`,
+      } satisfies ArikaIpcMessage);
     }
   });
 }
 
-export function onPrimaryMessage(
-  handler: (msg: ForwardCacheMutateMessage) => void,
-): void {
-  cluster.on("message", (_worker: cluster.Worker, message: unknown) => {
-    if (typeof message === "object" && message !== null && "type" in message) {
-      handler(message as ForwardCacheMutateMessage);
-    }
-  });
+export function isArikaIpcMessage(value: unknown): value is ArikaIpcMessage {
+  if (typeof value !== "object" || value === null || !("type" in value)) {
+    return false;
+  }
+  const type = (value as { type: unknown }).type;
+  return (
+    type === "ARIKA_RPC_MUTATE" ||
+    type === "ARIKA_RPC_GET" ||
+    type === "ARIKA_RPC_RESPONSE"
+  );
 }

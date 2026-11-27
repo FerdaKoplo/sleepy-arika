@@ -1,38 +1,29 @@
 {
-  "name": "arika-bench",
+  "name": "arika-app",
   "version": "1.0.0",
-  "description": "A high-performance backend architecture experiment comparing traditional synchronous database writes against a RAM-based **write-behind memory cluster**.",
-  "main": "index.js",
+  "description": "High-performance write-behind memory cluster backend powered by Arika.",
+  "main": "index.ts",
   "scripts": {
     "dev": "nodemon --exec 'ts-node -r tsconfig-paths/register' index.ts",
-    "start": "ts-node -r tsconfig-paths/register index.ts"
+    "start": "ts-node -r tsconfig-paths/register index.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
+  "type": "commonjs",
   "dependencies": {
     "@prisma/client": "^7.10.0",
-    "cors": "^2.8.6",
+    "dotenv": "^16.4.7",
     "fastify": "^4.26.0"
   },
-  "bin": {
-    "create-arika": "./bin/cli.js"
-  },
   "devDependencies": {
-    "@types/node": "^26.4.1",
+    "@types/node": "^22.10.0",
     "nodemon": "^3.1.14",
     "prisma": "^7.10.0",
     "ts-node": "^10.9.2",
-    "typescript": "^5.9.3",
-    "tsconfig-paths": "^4.2.0"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/FerdaKoplo/sleepy-arika.git"
-  },
-  "type": "commonjs",
-  "bugs": {
-    "url": "https://github.com/FerdaKoplo/sleepy-arika/issues"
-  },
-  "homepage": "https://github.com/FerdaKoplo/sleepy-arika#readme"
+    "tsconfig-paths": "^4.2.0",
+    "typescript": "^5.9.3"
+  }
 }
