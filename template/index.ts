@@ -5,7 +5,10 @@ import {
   healthCheckWhisper,
   readinessCheckWhisper,
 } from "whispers/health";
-import { arikaStatsWhisper } from "whispers/metrics.whisper";
+import {
+  arikaStatsWhisper,
+  arikaStreamWhisper,
+} from "whispers/metrics.whisper";
 import {
   clusteredProfileWhisper,
   deleteProfileWhisper,
@@ -24,6 +27,7 @@ arika
     healthCheckWhisper,
     readinessCheckWhisper,
     arikaStatsWhisper,
+    arikaStreamWhisper,
     clusteredProfileWhisper,
     unclusteredProfileWhisper,
     getProfileWhisper,

@@ -1,7 +1,11 @@
 import cluster from "node:cluster";
 import os from "node:os";
 import process from "node:process";
-import Fastify, { FastifyReply, FastifyRequest } from "fastify";
+import type {
+  FastifyInstance,
+  FastifyReply,
+  FastifyRequest,
+} from "fastify";
 import { ArikaRing } from "../pockets/ring";
 import { pocketRuntime, type PocketInstance } from "../pockets/runtime";
 import type { ArikaSyncDelegate } from "../pockets/type";
@@ -21,10 +25,24 @@ export interface ArikaOptions {
   logger?: boolean;
 }
 
+export type ArikaConfigureHook = (app: FastifyInstance) => Promise<void> | void;
+export type ArikaRequestHook = (
+  request: FastifyRequest,
+  reply: FastifyReply,
+) => Promise<void> | void;
+export type ArikaErrorHook = (
+  error: Error,
+  request: FastifyRequest,
+  reply: FastifyReply,
+) => Promise<unknown> | unknown;
+
 export class Arika {
   private whisperList: ArikaWhisper[] = [];
   private serviceRoutines: Array<() => Promise<void> | void> = [];
   private shutdownHooks: Array<() => Promise<void> | void> = [];
+  private configureHooks: ArikaConfigureHook[] = [];
+  private requestHooks: ArikaRequestHook[] = [];
+  private errorHook?: ArikaErrorHook;
   private registeredPockets: PocketInstance[] = [];
   private syncDelegate?: ArikaSyncDelegate;
 
@@ -73,9 +91,67 @@ export class Arika {
     return this;
   }
 
+  public configure(hook: ArikaConfigureHook): this {
+    this.configureHooks.push(hook);
+    return this;
+  }
+
+  public onRequest(hook: ArikaRequestHook): this {
+    this.requestHooks.push(hook);
+    return this;
+  }
+
+  public onError(handler: ArikaErrorHook): this {
+    this.errorHook = handler;
+    return this;
+  }
+
   public onShutdown(hook: () => Promise<void> | void): this {
     this.shutdownHooks.push(hook);
     return this;
+  }
+
+  /**
+   * Wires configured Fastify hooks, error handlers, and whispers onto a Fastify instance.
+   */
+  public async mountOnApp(
+    app: FastifyInstance,
+    contextInfo: {
+      departmentId: string;
+      workerCount: number;
+      ownerOf: (key: string) => string;
+    },
+  ): Promise<void> {
+    for (const configureHook of this.configureHooks) {
+      await configureHook(app);
+    }
+
+    for (const requestHook of this.requestHooks) {
+      app.addHook("onRequest", requestHook);
+    }
+
+    if (this.errorHook) {
+      const handler = this.errorHook;
+      app.setErrorHandler((error, request, reply) =>
+        handler(error, request, reply),
+      );
+    }
+
+    for (const whisper of this.whisperList) {
+      app.route({
+        method: whisper.method,
+        url: whisper.url,
+        ...whisper.options,
+        handler: async (request: FastifyRequest, reply: FastifyReply) => {
+          const context: ArikaContext = {
+            departmentId: contextInfo.departmentId,
+            workerCount: contextInfo.workerCount,
+            ownerOf: contextInfo.ownerOf,
+          };
+          return whisper.handler(request, reply, context);
+        },
+      });
+    }
   }
 
   public wake(port: number): void {
@@ -92,7 +168,6 @@ export class Arika {
   }
 
   private startPrimary(departmentIds: string[]): void {
-    // Use V8 structured clone serialization so Date/Map/Buffer values preserve types over IPC.
     cluster.setupPrimary({ serialization: "advanced" });
 
     console.log(
@@ -186,6 +261,7 @@ export class Arika {
       }
     }
 
+    const { default: Fastify } = await import("fastify");
     const app = Fastify({
       logger: this.logger,
       keepAliveTimeout: this.keepAliveTimeout,
@@ -206,21 +282,11 @@ export class Arika {
 
     await Promise.all(this.serviceRoutines.map((service) => service()));
 
-    for (const whisper of this.whisperList) {
-      app.route({
-        method: whisper.method,
-        url: whisper.url,
-        ...whisper.options,
-        handler: async (request: FastifyRequest, reply: FastifyReply) => {
-          const context: ArikaContext = {
-            departmentId,
-            workerCount: this.workerCount,
-            ownerOf: (key: string) => bridge.resolveOwner(key),
-          };
-          return whisper.handler(request, reply, context);
-        },
-      });
-    }
+    await this.mountOnApp(app, {
+      departmentId,
+      workerCount: this.workerCount,
+      ownerOf: (key: string) => bridge.resolveOwner(key),
+    });
 
     scheduler.start();
     await app.listen({ port, host: this.host });

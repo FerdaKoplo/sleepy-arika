@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-typecheck:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install CLI dependencies
+        run: npm ci
+
+      - name: Run unit, IPC cluster, durability, and CLI tests
+        run: npm test
+
+      - name: Scaffold template and verify Prisma + TypeScript
+        run: |
+          node bin/cli.js /tmp/arika-ci-app
+          cd /tmp/arika-ci-app
+          npm install
+          npx prisma generate
+          npm run typecheck
