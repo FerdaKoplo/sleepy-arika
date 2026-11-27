@@ -8,6 +8,7 @@ import type {
   ArikaSyncDelegate,
   PocketBatchItem,
   PocketConfig,
+  PocketMetricsSnapshot,
   PocketMutateEntry,
 } from "./type";
 import { PocketWal } from "./wal";
@@ -17,7 +18,7 @@ const ISOLATION_CIRCUIT_BREAKER_LIMIT = 5;
 
 /**
  * Encapsulated write-behind memory partition with WAL durability,
- * deletion tombstones, batch operations, and poison-pill isolation.
+ * deletion tombstones, batch operations, poison-pill isolation, and runtime metrics.
  */
 export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance {
   public readonly name: string;
@@ -30,6 +31,16 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
   >();
   private wal?: PocketWal<TState>;
   private isFlushing = false;
+
+  private hits = 0;
+  private misses = 0;
+  private mutations = 0;
+  private deletes = 0;
+  private flushes = 0;
+  private flushErrors = 0;
+  private evictions = 0;
+  private lastFlushDurationMs: number | null = null;
+  private lastFlushAt: string | null = null;
 
   constructor(
     config: PocketConfig<TState, TInput>,
@@ -132,7 +143,6 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
       }
     }
 
-    // Preserve deterministic caller key iteration order.
     const ordered = new Map<string, TState>();
     for (const entry of entries) {
       const value = results.get(entry.key);
@@ -186,11 +196,11 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
 
   public async applyLocalMutate(key: string, input: TInput): Promise<TState> {
     await this.ensureLoaded(key);
-    // Re-read synchronously after awaiting load so concurrent cold-start mutations serialize cleanly.
     const latest = this.store.get(key);
     const nextState = this.config.reduce(latest, input, key);
     this.wal?.appendSet(key, nextState);
     this.store.set(key, nextState, true);
+    this.mutations++;
 
     this.checkThreshold();
     return nextState;
@@ -203,6 +213,7 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
   public async applyLocalDelete(key: string): Promise<boolean> {
     this.wal?.appendDelete(key);
     const existed = this.store.markDeleted(key);
+    this.deletes++;
     this.checkThreshold();
     return existed;
   }
@@ -245,12 +256,16 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
 
   private async ensureLoaded(key: string): Promise<TState | undefined> {
     if (this.store.isTombstoned(key)) {
+      this.hits++;
       return undefined;
     }
 
     if (this.store.has(key)) {
+      this.hits++;
       return this.store.get(key);
     }
+
+    this.misses++;
 
     if (!this.config.load) {
       return undefined;
@@ -293,6 +308,7 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
     if (dirtyKeys.length === 0 && tombstoneKeys.length === 0) return 0;
 
     this.isFlushing = true;
+    const startedAt = Date.now();
     let totalProcessed = 0;
 
     try {
@@ -343,7 +359,13 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
       }
 
       this.compactWal();
+      this.flushes++;
+      this.lastFlushDurationMs = Date.now() - startedAt;
+      this.lastFlushAt = new Date().toISOString();
       return totalProcessed;
+    } catch (error) {
+      this.flushErrors++;
+      throw error;
     } finally {
       this.isFlushing = false;
     }
@@ -423,16 +445,46 @@ export class Pocket<TState, TInput = Partial<TState>> implements PocketInstance 
   }
 
   public evict(): number {
-    return this.store.evictStale();
+    const count = this.store.evictStale();
+    this.evictions += count;
+    return count;
   }
 
   public stats(): { size: number; dirty: number; tombstones: number } {
     return this.store.stats();
   }
 
+  public metrics(): PocketMetricsSnapshot {
+    const storeStats = this.store.stats();
+    return {
+      name: this.name,
+      size: storeStats.size,
+      dirty: storeStats.dirty,
+      tombstones: storeStats.tombstones,
+      hits: this.hits,
+      misses: this.misses,
+      mutations: this.mutations,
+      deletes: this.deletes,
+      flushes: this.flushes,
+      flushErrors: this.flushErrors,
+      evictions: this.evictions,
+      lastFlushDurationMs: this.lastFlushDurationMs,
+      lastFlushAt: this.lastFlushAt,
+    };
+  }
+
   public clear(): void {
     this.inflightLoads.clear();
     this.store.clear();
+    this.hits = 0;
+    this.misses = 0;
+    this.mutations = 0;
+    this.deletes = 0;
+    this.flushes = 0;
+    this.flushErrors = 0;
+    this.evictions = 0;
+    this.lastFlushDurationMs = null;
+    this.lastFlushAt = null;
   }
 }
 

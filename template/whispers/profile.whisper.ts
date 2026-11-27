@@ -42,6 +42,55 @@ export const clusteredProfileWhisper = defineWhisper<ProfileSchema>({
   },
 });
 
+export const unclusteredProfileWhisper = defineWhisper<ProfileSchema>({
+  method: "POST",
+  url: "/api/unclustered/profile/:id",
+  options: {
+    schema: {
+      params: {
+        type: "object",
+        required: ["id"],
+        properties: {
+          id: { type: "string", minLength: 1 },
+        },
+      },
+      body: {
+        type: "object",
+        properties: {
+          username: { type: "string", minLength: 1 },
+          actionsLogged: { type: "integer", minimum: 0 },
+        },
+      },
+    },
+  },
+  handler: async (request) => {
+    const userId = request.params.id;
+    const { username, actionsLogged } = request.body ?? {};
+    const delta = actionsLogged ?? 0;
+
+    const updatedProfile = await prisma.$transaction(async (tx) => {
+      const existing = await tx.profile.findUnique({ where: { id: userId } });
+      return tx.profile.upsert({
+        where: { id: userId },
+        update: {
+          username: username ?? existing?.username ?? `user_${userId}`,
+          actionsLogged: (existing?.actionsLogged ?? 0) + delta,
+        },
+        create: {
+          id: userId,
+          username: username ?? `user_${userId}`,
+          actionsLogged: delta,
+        },
+      });
+    });
+
+    return {
+      message: "Direct database write completed",
+      data: updatedProfile,
+    };
+  },
+});
+
 export const getProfileWhisper = defineWhisper<ProfileParamsSchema>({
   method: "GET",
   url: "/api/clustered/profile/:id",

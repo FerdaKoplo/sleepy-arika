@@ -13,6 +13,48 @@ export interface PocketMutateEntry<TInput = unknown> {
   input: TInput;
 }
 
+export interface PocketMetricsSnapshot {
+  name: string;
+  size: number;
+  dirty: number;
+  tombstones: number;
+  hits: number;
+  misses: number;
+  mutations: number;
+  deletes: number;
+  flushes: number;
+  flushErrors: number;
+  evictions: number;
+  lastFlushDurationMs: number | null;
+  lastFlushAt: string | null;
+}
+
+export interface DepartmentStatsSnapshot {
+  departmentId: string;
+  uptimeSec: number;
+  memoryRssMb: number;
+  pockets: PocketMetricsSnapshot[];
+}
+
+export interface ClusterStatsReport {
+  workerCount: number;
+  respondingDepartments: number;
+  totals: {
+    entries: number;
+    dirty: number;
+    tombstones: number;
+    hits: number;
+    misses: number;
+    hitRate: number;
+    mutations: number;
+    deletes: number;
+    flushes: number;
+    flushErrors: number;
+    evictions: number;
+  };
+  departments: DepartmentStatsSnapshot[];
+}
+
 export interface PocketConfig<TState, TInput> {
   /** Unique namespace for this pocket across all workers. */
   name: string;
@@ -66,6 +108,7 @@ export interface PocketTransport {
     pocketName: string,
     keys: string[],
   ): Promise<Array<{ key: string; data: TState | undefined }>>;
+  collectAllStats?(): Promise<DepartmentStatsSnapshot[]>;
 }
 
 export type ArikaSyncDelegate = (
@@ -119,6 +162,22 @@ export type ArikaIpcMessage =
       targetDepartment: string;
       pocketName: string;
       keys: string[];
+    }
+  | {
+      type: "ARIKA_RPC_STATS_FANOUT";
+      requestId: string;
+      sourceDepartment: string;
+    }
+  | {
+      type: "ARIKA_RPC_STATS_REQ";
+      requestId: string;
+      sourceDepartment: string;
+    }
+  | {
+      type: "ARIKA_RPC_STATS_RES";
+      requestId: string;
+      departmentId: string;
+      stats: DepartmentStatsSnapshot;
     }
   | {
       type: "ARIKA_RPC_RESPONSE";

@@ -1,6 +1,10 @@
+import process from "node:process";
 import { ArikaRing } from "./ring";
 import type {
   ArikaSyncDelegate,
+  ClusterStatsReport,
+  DepartmentStatsSnapshot,
+  PocketMetricsSnapshot,
   PocketMutateEntry,
   PocketTransport,
 } from "./type";
@@ -21,6 +25,7 @@ export interface PocketInstance {
   flush(fallbackDelegate?: ArikaSyncDelegate): Promise<number>;
   evict(): number;
   stats(): { size: number; dirty: number; tombstones: number };
+  metrics(): PocketMetricsSnapshot;
   clear(): void;
 }
 
@@ -70,7 +75,7 @@ class LocalPocketTransport implements PocketTransport {
 
 /**
  * Central coordinator encapsulating registered pockets, WAL recovery,
- * threshold notifications, and cluster/distributed transport binding.
+ * threshold notifications, metrics aggregation, and transport binding.
  */
 export class PocketRuntime {
   private readonly pockets = new Map<string, PocketInstance>();
@@ -176,6 +181,73 @@ export class PocketRuntime {
     keys: string[],
   ): Promise<Array<{ key: string; data: unknown }>> {
     return this.requirePocket(pocketName).applyLocalGetMany(keys);
+  }
+
+  public collectLocalStats(): DepartmentStatsSnapshot {
+    const memoryRssMb = Math.round(
+      (process.memoryUsage().rss / (1024 * 1024)) * 100,
+    ) / 100;
+
+    return {
+      departmentId: this.transport.getLocalDepartmentId(),
+      uptimeSec: Math.round(process.uptime()),
+      memoryRssMb,
+      pockets: Array.from(this.pockets.values()).map((p) => p.metrics()),
+    };
+  }
+
+  public async collectClusterStats(): Promise<ClusterStatsReport> {
+    const departments = this.transport.collectAllStats
+      ? await this.transport.collectAllStats()
+      : [this.collectLocalStats()];
+
+    departments.sort((a, b) =>
+      a.departmentId.localeCompare(b.departmentId, undefined, {
+        numeric: true,
+      }),
+    );
+
+    const totals = {
+      entries: 0,
+      dirty: 0,
+      tombstones: 0,
+      hits: 0,
+      misses: 0,
+      hitRate: 0,
+      mutations: 0,
+      deletes: 0,
+      flushes: 0,
+      flushErrors: 0,
+      evictions: 0,
+    };
+
+    for (const dept of departments) {
+      for (const pocket of dept.pockets) {
+        totals.entries += pocket.size;
+        totals.dirty += pocket.dirty;
+        totals.tombstones += pocket.tombstones;
+        totals.hits += pocket.hits;
+        totals.misses += pocket.misses;
+        totals.mutations += pocket.mutations;
+        totals.deletes += pocket.deletes;
+        totals.flushes += pocket.flushes;
+        totals.flushErrors += pocket.flushErrors;
+        totals.evictions += pocket.evictions;
+      }
+    }
+
+    const totalLookups = totals.hits + totals.misses;
+    totals.hitRate =
+      totalLookups > 0
+        ? Math.round((totals.hits / totalLookups) * 10_000) / 10_000
+        : 0;
+
+    return {
+      workerCount: this.transport.getWorkerCount(),
+      respondingDepartments: departments.length,
+      totals,
+      departments,
+    };
   }
 
   public async flushPocket(
